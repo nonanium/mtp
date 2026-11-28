@@ -12,7 +12,7 @@ pub use mtp_native::PipeWriter;
 
 pub use MTPClient as Client;
 pub use MTPConnection as Connection;
-pub use config::{ClientConfig, ClientTlsConfig, Policy};
+pub use config::{ClientConfig, ClientTlsConfig, Policy, TransportProtocol, TransportSet};
 pub use connection::MTPConnection;
 pub use mtp_native::Receiver;
 pub use mtp_native::SendMode;
@@ -40,14 +40,12 @@ use mtp_common::{CommunicationError, HandshakeOutcome, RejectionReason};
 use connection::connection_from_parts;
 
 fn native_client_config(config: &ClientConfig) -> mtp_native::ClientConfig {
+    let native = mtp_native::ClientConfig::new(config.policy)
+        .with_allowed_transports(config.allowed_transports);
     match &config.tls {
-        ClientTlsConfig::SystemRoots => mtp_native::ClientConfig::new(config.policy),
-        ClientTlsConfig::PinnedPem(cert_pem) => {
-            mtp_native::ClientConfig::new(config.policy).with_server_certificate(cert_pem.clone())
-        }
-        ClientTlsConfig::PinnedSpkiSha256(hash) => {
-            mtp_native::ClientConfig::new(config.policy).with_pinned_certificate_hash(*hash)
-        }
+        ClientTlsConfig::SystemRoots => native,
+        ClientTlsConfig::PinnedPem(cert_pem) => native.with_server_certificate(cert_pem.clone()),
+        ClientTlsConfig::PinnedSpkiSha256(hash) => native.with_pinned_certificate_hash(*hash),
     }
 }
 
@@ -185,6 +183,14 @@ async fn select_codec(
             host_versions,
         });
     }
+    if selection.get_data(DataType::Connected) == Some(&DataValue::BoolFalse) {
+        return Err(CommunicationError::AuthenticationFailed(
+            selection
+                .get_str(DataType::ErrorMessage)
+                .unwrap_or("host rejected the connection")
+                .into(),
+        ));
+    }
     let expected = mtp_codec::CommunicationType::IdentificationResponse
         .try_to_id(bootstrap)
         .ok_or_else(|| CommunicationError::Other("bootstrap response is unavailable".into()))?;
@@ -214,16 +220,84 @@ async fn select_codec(
     Ok((version, codec))
 }
 
+async fn send_opening(
+    sender: &Sender,
+    receiver: &Receiver,
+    opening: &CommunicationValue,
+    bootstrap: &TypeMap,
+    offered: &[Version],
+) -> Result<(Version, VersionedCodec), CommunicationError> {
+    sender.set_type_map(bootstrap).await;
+    receiver.set_type_map(bootstrap).await;
+    sender.send(opening).await?;
+    select_codec(sender, receiver, bootstrap, offered).await
+}
+
+#[cfg(feature = "crypto")]
+async fn open_authenticated(
+    config: &ClientConfig,
+    keys: &mtp_crypto::Keyring,
+    host_public_key_bundle: &mtp_crypto::PublicKeyBundle,
+    public_key_bytes: Vec<u8>,
+    registration: bool,
+) -> Result<(Sender, Receiver, (Version, VersionedCodec, u128)), CommunicationError> {
+    use mtp_codec::CommunicationType;
+
+    let bootstrap = bootstrap_type_map();
+    let offered = supported_versions();
+    let (kind, client_id, context) = if registration {
+        (CommunicationType::Register, None, "auth_register challenge")
+    } else {
+        (
+            CommunicationType::Identification,
+            Some(config.client_id),
+            "auth_connect challenge",
+        )
+    };
+    let mut opening = CommunicationValue::new_with_type_map(kind, &bootstrap)
+        .add_typed_default(DataType::Version, version_offer(&offered))
+        .add_typed_default(
+            DataType::DictionaryFingerprint,
+            mtp_codec::dictionary::offer(&offered)?,
+        )
+        .add_typed_default(DataType::PublicKeys, DataValue::Bytes(public_key_bytes));
+    if let Some(id) = client_id {
+        opening = opening.add_typed_default(DataType::Id, DataValue::UnsignedNumber(id.into()));
+    }
+    if let Some(description) = &config.description {
+        opening =
+            opening.add_typed_default(DataType::Description, DataValue::Str(description.clone()));
+    }
+
+    let (opening, bootstrap, offered) = (&opening, &bootstrap, offered.as_slice());
+    mtp_native::client::connect_with_bootstrap(
+        &config.url,
+        native_client_config(config),
+        move |sender, receiver| async move {
+            let (version, codec) =
+                send_opening(&sender, &receiver, opening, bootstrap, offered).await?;
+            let challenge = crypto::receive_verified_challenge(
+                &receiver,
+                codec.type_map(),
+                host_public_key_bundle,
+                client_id.unwrap_or(0),
+                context,
+                config.require_pq,
+                !keys.sig_pq_secret_key.as_bytes().is_empty(),
+            )
+            .await?;
+            Ok((version, codec, challenge))
+        },
+    )
+    .await
+}
+
 pub struct MTPClient;
 
 impl MTPClient {
     pub async fn connect(config: ClientConfig) -> Result<MTPConnection, CommunicationError> {
-        let (sender, receiver) =
-            mtp_native::connect_with_config(&config.url, native_client_config(&config)).await?;
         let bootstrap = bootstrap_type_map();
         let offered = supported_versions();
-        sender.set_type_map(&bootstrap).await;
-        receiver.set_type_map(&bootstrap).await;
         let mut ident = CommunicationValue::new_with_type_map(
             mtp_codec::CommunicationType::Identification,
             &bootstrap,
@@ -241,36 +315,42 @@ impl MTPClient {
             ident = ident.add_typed_default(DataType::Description, DataValue::Str(desc.clone()));
         }
 
-        sender.send(&ident).await?;
-
-        let (negotiated, codec) = select_codec(&sender, &receiver, &bootstrap, &offered).await?;
-
-        let response = receiver.receive().await?;
-        mtp_codec::dictionary::verify_selection(&response, codec.type_map())?;
-        let outcome = parse_handshake_response(&response, codec.type_map())?;
-        let (returned_version, assigned_id) = match outcome {
-            mtp_common::HandshakeOutcome::Accepted {
-                version,
-                assigned_id,
-            } => (
-                Version::parse(&version).ok_or_else(|| {
-                    CommunicationError::Other("host returned an invalid negotiated version".into())
-                })?,
-                assigned_id,
-            ),
-            mtp_common::HandshakeOutcome::Rejected { reason } => {
-                sender.close().await;
-                return Err(CommunicationError::Other(reason.to_string()));
-            }
-        };
+        let (ident, bootstrap, offered) = (&ident, &bootstrap, offered.as_slice());
+        let (sender, receiver, (negotiated, codec, assigned_id)) =
+            mtp_native::client::connect_with_bootstrap(
+                &config.url,
+                native_client_config(&config),
+                move |sender, receiver| async move {
+                    let (negotiated, codec) =
+                        send_opening(&sender, &receiver, ident, bootstrap, offered).await?;
+                    let response = receiver.receive().await?;
+                    let outcome = parse_handshake_response(&response, codec.type_map())?;
+                    let (version, assigned_id) = match outcome {
+                        HandshakeOutcome::Accepted {
+                            version,
+                            assigned_id,
+                        } => (version, assigned_id),
+                        HandshakeOutcome::Rejected { reason } => {
+                            return Err(CommunicationError::Other(reason.to_string()));
+                        }
+                    };
+                    mtp_codec::dictionary::verify_selection(&response, codec.type_map())?;
+                    let returned_version = Version::parse(&version).ok_or_else(|| {
+                        CommunicationError::Other(
+                            "host returned an invalid negotiated version".into(),
+                        )
+                    })?;
+                    if returned_version != negotiated {
+                        return Err(CommunicationError::Other(
+                            "host changed the negotiated protocol version".into(),
+                        ));
+                    }
+                    Ok((negotiated, codec, assigned_id))
+                },
+            )
+            .await?;
         #[cfg(not(feature = "crypto"))]
         let _ = assigned_id;
-        if returned_version != negotiated {
-            sender.close().await;
-            return Err(CommunicationError::Other(
-                "host changed the negotiated protocol version".into(),
-            ));
-        }
 
         #[cfg(feature = "crypto")]
         let client_id = assigned_id;
@@ -318,63 +398,21 @@ impl MTPClient {
     ) -> Result<MTPConnection, CommunicationError> {
         use mtp_codec::CommunicationType;
 
-        let (sender, receiver) =
-            mtp_native::connect_with_config(&config.url, native_client_config(&config)).await?;
-
-        let bootstrap = bootstrap_type_map();
-        let offered = supported_versions();
-        sender.set_type_map(&bootstrap).await;
-        receiver.set_type_map(&bootstrap).await;
         let public_key_bytes = keys
             .public_key_bundle()
             .try_as_bytes()
             .map_err(|error| CommunicationError::ParseError(error.to_string()))?;
-
-        let mut ident =
-            CommunicationValue::new_with_type_map(CommunicationType::Identification, &bootstrap)
-                .add_typed_default(DataType::Version, version_offer(&offered))
-                .add_typed_default(
-                    DataType::DictionaryFingerprint,
-                    mtp_codec::dictionary::offer(&offered)?,
-                )
-                .add_typed_default(
-                    DataType::Id,
-                    DataValue::UnsignedNumber(config.client_id as u128),
-                )
-                // This capability marker lets a non-crypto host reject an
-                // authentication attempt instead of treating it as a plain
-                // unauthenticated connection.
-                .add_typed_default(DataType::PublicKeys, DataValue::Bytes(public_key_bytes));
-        if let Some(desc) = &config.description {
-            ident = ident.add_typed_default(DataType::Description, DataValue::Str(desc.clone()));
-        }
-        if let Err(e) = sender.send(&ident).await {
-            sender.close().await;
-            return Err(e);
-        }
-
-        let (negotiated, handshake_codec) =
-            select_codec(&sender, &receiver, &bootstrap, &offered).await?;
+        let (sender, receiver, (negotiated, handshake_codec, server_challenge)) =
+            open_authenticated(
+                &config,
+                keys,
+                host_public_key_bundle,
+                public_key_bytes,
+                false,
+            )
+            .await?;
         let tm = handshake_codec.type_map().clone();
         let version_str = negotiated.to_string();
-
-        let server_challenge = match crypto::receive_verified_challenge(
-            &receiver,
-            &tm,
-            host_public_key_bundle,
-            config.client_id,
-            "auth_connect challenge",
-            config.require_pq,
-            !keys.sig_pq_secret_key.as_bytes().is_empty(),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                sender.close().await;
-                return Err(e);
-            }
-        };
 
         let client_nonce: u128 = rand::random();
         let proof_payload = mtp_crypto::auth::login_proof_payload(
@@ -522,57 +560,21 @@ impl MTPClient {
     ) -> Result<MTPConnection, CommunicationError> {
         use mtp_codec::CommunicationType;
 
-        let (sender, receiver) =
-            mtp_native::connect_with_config(&config.url, native_client_config(&config)).await?;
-
-        let bootstrap = bootstrap_type_map();
-        let offered = supported_versions();
-        sender.set_type_map(&bootstrap).await;
-        receiver.set_type_map(&bootstrap).await;
-        let pk_bundle = keys.public_key_bundle();
-        let pk_bytes = pk_bundle
+        let pk_bytes = keys
+            .public_key_bundle()
             .try_as_bytes()
             .map_err(|error| CommunicationError::ParseError(error.to_string()))?;
-
-        let mut register =
-            CommunicationValue::new_with_type_map(CommunicationType::Register, &bootstrap)
-                .add_typed_default(DataType::Version, version_offer(&offered))
-                .add_typed_default(
-                    DataType::DictionaryFingerprint,
-                    mtp_codec::dictionary::offer(&offered)?,
-                )
-                .add_typed_default(DataType::PublicKeys, DataValue::Bytes(pk_bytes.clone()));
-        if let Some(desc) = &config.description {
-            register =
-                register.add_typed_default(DataType::Description, DataValue::Str(desc.clone()));
-        }
-        if let Err(e) = sender.send(&register).await {
-            sender.close().await;
-            return Err(e);
-        }
-
-        let (negotiated, handshake_codec) =
-            select_codec(&sender, &receiver, &bootstrap, &offered).await?;
+        let (sender, receiver, (negotiated, handshake_codec, server_challenge)) =
+            open_authenticated(
+                &config,
+                keys,
+                host_public_key_bundle,
+                pk_bytes.clone(),
+                true,
+            )
+            .await?;
         let tm = handshake_codec.type_map().clone();
         let version_str = negotiated.to_string();
-
-        let server_challenge = match crypto::receive_verified_challenge(
-            &receiver,
-            &tm,
-            host_public_key_bundle,
-            0,
-            "auth_register challenge",
-            config.require_pq,
-            !keys.sig_pq_secret_key.as_bytes().is_empty(),
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                sender.close().await;
-                return Err(e);
-            }
-        };
 
         let client_nonce: u128 = rand::random();
         let proof_payload = mtp_crypto::auth::register_proof_payload(

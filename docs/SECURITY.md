@@ -8,13 +8,13 @@ Report suspected vulnerabilities privately to the project maintainers. Include t
 
 ## Security Boundaries
 
-MTP runs over QUIC and relies on TLS for transport confidentiality and peer authentication. The native transport uses `wtransport`; the browser client uses WebTransport. MTP authentication adds application-level signatures and does not replace TLS certificate verification.
+MTP relies on TLS for transport confidentiality and server authentication over WebTransport, secure WebSocket, and native TLS/TCP. MTP authentication adds application-level signatures. End-to-end pipe sessions authenticate and encrypt records independently of the selected transport.
 
 MTP does not provide anonymity. Client identifiers and connection metadata are visible to the host. It also cannot protect data after a client or host endpoint has been compromised.
 
 ## TLS Certificate Verification
 
-The native client uses the system root store by default. It also supports a pinned PEM certificate or an SPKI SHA-256 pin. Browser clients use the browser root store unless `serverCertificateHashes` is configured for WebTransport.
+The native client uses the system root store by default. It supports a pinned PEM certificate or an SPKI SHA-256 pin across transports. Browser clients use the browser root store. Setting `serverCertificateHashes` restricts browser discovery to WebTransport, which can enforce those hashes.
 
 | Configuration | Trusts | Intended use |
 | --- | --- | --- |

@@ -19,7 +19,11 @@ import type { InternalCredentials } from "./credentials.js";
 import { inputU64, normalizeBytes, publicKeyBundleToKeys } from "./codec.js";
 import { resolveSignatureVerificationPolicy } from "./signature-policy.js";
 import type { MTPSignatureVerificationPolicy } from "./signature-policy.js";
-import type { MTPEncryptedPipeReader, MTPEncryptedPipeWriter } from "./encrypted-pipe.js";
+import type {
+  MTPEncryptedPipeReader,
+  MTPEncryptedPipeReaderSource,
+  MTPEncryptedPipeWriter,
+} from "./encrypted-pipe.js";
 
 export interface PipeClientContext {
   raw: RawBindings.WasmClient;
@@ -46,11 +50,12 @@ function pipeWriter(
 function pipeReader(
   raw: RawBindings.PipeReader,
   normalizeError: PipeClientContext["normalizeError"],
-): MTPPipeReader {
+): MTPEncryptedPipeReaderSource {
   return {
     pipeId: raw.pipe_id(),
     description: raw.description(),
     read: async () => (await normalizeError(raw.read())) as Uint8Array | null,
+    cancel: () => raw.cancel(),
   };
 }
 

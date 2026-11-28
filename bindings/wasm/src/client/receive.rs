@@ -158,8 +158,7 @@ impl WasmClient {
         let connection_generation = self.connection_generation.clone();
         let error_generation = connection_generation.clone();
         let state = self.state.clone();
-        let pending_state_callbacks = self.pending_state_callbacks.clone();
-        let state_callback = self.state_callback.as_ref().clone();
+        let state_callback = self.state_callback.clone();
         let on_msg = self.on_message.clone();
         let on_err = self.on_error.clone();
         let subscriptions = self.subscriptions.clone();
@@ -263,12 +262,7 @@ impl WasmClient {
             if let Some(current_transport) = transport_for_cleanup.borrow_mut().take() {
                 current_transport.close();
             }
-            set_shared_state(
-                &state,
-                &pending_state_callbacks,
-                &state_callback,
-                ConnectionState::Disconnected,
-            );
+            set_shared_state(&state, &state_callback, ConnectionState::Disconnected);
             stop_ping_timer(&ping_timer);
             ping_tracker.borrow_mut().clear();
             ping_ms.set(None);

@@ -1,38 +1,77 @@
+use crate::TransportProtocol;
 use mtp_common::{CommunicationError, TransportPhase};
-use mtp_core::{TransportConnection, TransportRecvStream, TransportSendStream};
+use mtp_core::{
+    MultiplexedConnection, MultiplexedRecvStream, MultiplexedSendStream, TransportConnection,
+    TransportRecvStream, TransportSendStream,
+};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[derive(Clone)]
 pub struct NativeConnection {
-    connection: wtransport::Connection,
-    diagnostics: std::sync::Arc<
-        std::sync::Mutex<(
-            Option<std::time::Instant>,
-            wtransport::quinn::ConnectionStats,
-        )>,
-    >,
+    transport: NativeTransport,
 }
 
+#[derive(Clone)]
+enum NativeTransport {
+    WebTransport(wtransport::Connection, QuicDiagnostics),
+    Multiplexed(MultiplexedConnection, TransportProtocol),
+}
+
+type QuicDiagnostics = std::sync::Arc<
+    std::sync::Mutex<(
+        Option<std::time::Instant>,
+        wtransport::quinn::ConnectionStats,
+    )>,
+>;
+
 pub struct NativeSendStream {
-    stream: wtransport::SendStream,
+    stream: SendStream,
 }
 
 pub struct NativeRecvStream {
-    stream: wtransport::RecvStream,
+    stream: RecvStream,
+}
+
+enum SendStream {
+    WebTransport(wtransport::SendStream),
+    Multiplexed(MultiplexedSendStream),
+}
+
+enum RecvStream {
+    WebTransport(wtransport::RecvStream),
+    Multiplexed(MultiplexedRecvStream),
 }
 
 impl NativeConnection {
     pub fn new(connection: wtransport::Connection) -> Self {
         Self {
-            connection,
-            diagnostics: std::sync::Arc::new(std::sync::Mutex::new((None, Default::default()))),
+            transport: NativeTransport::WebTransport(connection, Default::default()),
+        }
+    }
+
+    pub(crate) fn multiplexed(
+        connection: MultiplexedConnection,
+        protocol: TransportProtocol,
+    ) -> Self {
+        Self {
+            transport: NativeTransport::Multiplexed(connection, protocol),
+        }
+    }
+
+    pub fn transport_protocol(&self) -> TransportProtocol {
+        match self.transport {
+            NativeTransport::WebTransport(..) => TransportProtocol::WebTransport,
+            NativeTransport::Multiplexed(_, protocol) => protocol,
         }
     }
 
     fn sample_usage(&self, force: bool) {
-        let Ok(mut previous) = self.diagnostics.lock() else {
+        let NativeTransport::WebTransport(connection, diagnostics) = &self.transport else {
+            return;
+        };
+        let Ok(mut previous) = diagnostics.lock() else {
             return;
         };
         if !force
@@ -42,7 +81,7 @@ impl NativeConnection {
         {
             return;
         }
-        let current = self.connection.quic_connection().stats();
+        let current = connection.quic_connection().stats();
         let old = &previous.1;
         for (name, value) in [
             (
@@ -92,20 +131,44 @@ impl NativeConnection {
         *previous = (Some(std::time::Instant::now()), current);
     }
 
-    pub fn inner(&self) -> &wtransport::Connection {
-        &self.connection
+    pub fn inner(&self) -> Option<&wtransport::Connection> {
+        self.as_webtransport()
+    }
+
+    /// Borrow the QUIC connection when WebTransport was selected.
+    pub fn as_webtransport(&self) -> Option<&wtransport::Connection> {
+        match &self.transport {
+            NativeTransport::WebTransport(connection, _) => Some(connection),
+            NativeTransport::Multiplexed(..) => None,
+        }
     }
 }
 
 impl NativeSendStream {
-    pub fn into_inner(self) -> wtransport::SendStream {
-        self.stream
+    pub fn into_inner(self) -> Option<wtransport::SendStream> {
+        self.try_into_webtransport().ok()
+    }
+
+    /// Extract the QUIC stream or return the original transport stream.
+    pub fn try_into_webtransport(self) -> Result<wtransport::SendStream, Self> {
+        match self.stream {
+            SendStream::WebTransport(stream) => Ok(stream),
+            SendStream::Multiplexed(_) => Err(self),
+        }
     }
 }
 
 impl NativeRecvStream {
-    pub fn into_inner(self) -> wtransport::RecvStream {
-        self.stream
+    pub fn into_inner(self) -> Option<wtransport::RecvStream> {
+        self.try_into_webtransport().ok()
+    }
+
+    /// Extract the QUIC stream or return the original transport stream.
+    pub fn try_into_webtransport(self) -> Result<wtransport::RecvStream, Self> {
+        match self.stream {
+            RecvStream::WebTransport(stream) => Ok(stream),
+            RecvStream::Multiplexed(_) => Err(self),
+        }
     }
 }
 
@@ -137,15 +200,24 @@ impl AsyncWrite for NativeSendStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, buf)
+        match &mut self.stream {
+            SendStream::WebTransport(stream) => Pin::new(stream).poll_write(cx, buf),
+            SendStream::Multiplexed(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        match &mut self.stream {
+            SendStream::WebTransport(stream) => Pin::new(stream).poll_flush(cx),
+            SendStream::Multiplexed(stream) => Pin::new(stream).poll_flush(cx),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        match &mut self.stream {
+            SendStream::WebTransport(stream) => Pin::new(stream).poll_shutdown(cx),
+            SendStream::Multiplexed(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
     }
 }
 
@@ -155,58 +227,76 @@ impl AsyncRead for NativeRecvStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
+        match &mut self.stream {
+            RecvStream::WebTransport(stream) => Pin::new(stream).poll_read(cx, buf),
+            RecvStream::Multiplexed(stream) => Pin::new(stream).poll_read(cx, buf),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl TransportSendStream for NativeSendStream {
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), CommunicationError> {
-        self.stream
-            .write_all(buf)
-            .await
-            // Once wtransport has accepted a write attempt it cannot tell us
-            // whether any prefix reached the peer. Retrying could duplicate an
-            // application message, so preserve that ambiguity for the core
-            // framing policy.
-            .map_err(|_| CommunicationError::DeliveryUnknownAt {
-                phase: TransportPhase::WriteFrame,
-            })
+        match &mut self.stream {
+            SendStream::WebTransport(stream) => {
+                stream
+                    .write_all(buf)
+                    .await
+                    .map_err(|_| CommunicationError::DeliveryUnknownAt {
+                        phase: TransportPhase::WriteFrame,
+                    })
+            }
+            SendStream::Multiplexed(stream) => stream.write_all(buf).await,
+        }
     }
 
     async fn finish(&mut self) -> Result<(), CommunicationError> {
-        self.stream
-            .finish()
-            .await
-            .map_err(|_| CommunicationError::DeliveryUnknownAt {
-                phase: TransportPhase::FinishStream,
-            })
+        match &mut self.stream {
+            SendStream::WebTransport(stream) => {
+                stream
+                    .finish()
+                    .await
+                    .map_err(|_| CommunicationError::DeliveryUnknownAt {
+                        phase: TransportPhase::FinishStream,
+                    })
+            }
+            SendStream::Multiplexed(stream) => stream.finish().await,
+        }
     }
 
     fn reset(&mut self, code: u32) -> Result<(), CommunicationError> {
-        self.stream
-            .reset(wtransport::VarInt::from_u32(code))
-            .map_err(|_| CommunicationError::ClosedLocally)
+        match &mut self.stream {
+            SendStream::WebTransport(stream) => stream
+                .reset(wtransport::VarInt::from_u32(code))
+                .map_err(|_| CommunicationError::ClosedLocally),
+            SendStream::Multiplexed(stream) => stream.reset(code),
+        }
     }
 }
 
 #[async_trait::async_trait]
 impl TransportRecvStream for NativeRecvStream {
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), CommunicationError> {
-        self.stream
-            .read_exact(buf)
-            .await
-            .map_err(|error| match error {
-                wtransport::error::StreamReadExactError::FinishedEarly(_) => {
-                    CommunicationError::ClosedByPeer
-                }
-                wtransport::error::StreamReadExactError::Read(error) => read_error(error),
-            })
+        match &mut self.stream {
+            RecvStream::WebTransport(stream) => {
+                stream.read_exact(buf).await.map_err(|error| match error {
+                    wtransport::error::StreamReadExactError::FinishedEarly(_) => {
+                        CommunicationError::ClosedByPeer
+                    }
+                    wtransport::error::StreamReadExactError::Read(error) => read_error(error),
+                })
+            }
+            RecvStream::Multiplexed(stream) => stream.read_exact(buf).await,
+        }
     }
 
     async fn read_chunk(&mut self, max: usize) -> Result<Option<Vec<u8>>, CommunicationError> {
+        let stream = match &mut self.stream {
+            RecvStream::WebTransport(stream) => stream,
+            RecvStream::Multiplexed(stream) => return stream.read_chunk(max).await,
+        };
         let mut bytes = vec![0; max];
-        let Some(read) = self.stream.read(&mut bytes).await.map_err(read_error)? else {
+        let Some(read) = stream.read(&mut bytes).await.map_err(read_error)? else {
             return Ok(None);
         };
         bytes.truncate(read);
@@ -214,7 +304,10 @@ impl TransportRecvStream for NativeRecvStream {
     }
 
     fn stop(self, code: u32) -> Result<(), CommunicationError> {
-        self.stream.stop(wtransport::VarInt::from_u32(code));
+        match self.stream {
+            RecvStream::WebTransport(stream) => stream.stop(wtransport::VarInt::from_u32(code)),
+            RecvStream::Multiplexed(stream) => return stream.stop(code),
+        }
         Ok(())
     }
 }
@@ -225,36 +318,52 @@ impl TransportConnection for NativeConnection {
     type RecvStream = NativeRecvStream;
 
     async fn open_uni(&self) -> Result<Self::SendStream, CommunicationError> {
-        let opening = self.connection.open_uni().await.map_err(|error| {
-            CommunicationError::transport(TransportPhase::OpenStream, error.to_string())
-        })?;
-        opening
-            .await
-            .map(|stream| NativeSendStream { stream })
-            .map_err(|error| {
-                CommunicationError::transport(TransportPhase::OpenStream, error.to_string())
-            })
+        let stream = match &self.transport {
+            NativeTransport::WebTransport(connection, _) => {
+                let opening = connection.open_uni().await.map_err(|error| {
+                    CommunicationError::transport(TransportPhase::OpenStream, error.to_string())
+                })?;
+                SendStream::WebTransport(opening.await.map_err(|error| {
+                    CommunicationError::transport(TransportPhase::OpenStream, error.to_string())
+                })?)
+            }
+            NativeTransport::Multiplexed(connection, _) => {
+                SendStream::Multiplexed(connection.open_uni().await?)
+            }
+        };
+        Ok(NativeSendStream { stream })
     }
 
     async fn accept_uni(&self) -> Result<Self::RecvStream, CommunicationError> {
         self.sample_usage(false);
-        self.connection
-            .accept_uni()
-            .await
-            .map(|stream| NativeRecvStream { stream })
-            .map_err(connection_error)
+        let stream = match &self.transport {
+            NativeTransport::WebTransport(connection, _) => {
+                RecvStream::WebTransport(connection.accept_uni().await.map_err(connection_error)?)
+            }
+            NativeTransport::Multiplexed(connection, _) => {
+                RecvStream::Multiplexed(connection.accept_uni().await?)
+            }
+        };
+        Ok(NativeRecvStream { stream })
     }
 
     fn close_reason(&self) -> Option<CommunicationError> {
-        self.connection
-            .quic_connection()
-            .close_reason()
-            .map(|error| connection_error(error.into()))
+        match &self.transport {
+            NativeTransport::WebTransport(connection, _) => connection
+                .quic_connection()
+                .close_reason()
+                .map(|error| connection_error(error.into())),
+            NativeTransport::Multiplexed(connection, _) => connection.close_reason(),
+        }
     }
 
     fn close(&self, code: u32, reason: &[u8]) {
         self.sample_usage(true);
-        self.connection
-            .close(wtransport::VarInt::from_u32(code), reason);
+        match &self.transport {
+            NativeTransport::WebTransport(connection, _) => {
+                connection.close(wtransport::VarInt::from_u32(code), reason)
+            }
+            NativeTransport::Multiplexed(connection, _) => connection.close(code, reason),
+        }
     }
 }

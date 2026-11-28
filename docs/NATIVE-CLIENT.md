@@ -1,6 +1,6 @@
 # MTP Native Client
 
-The native client is a Rust library (`mtp-client`) for connecting to an MTP host over QUIC. It uses `wtransport` under the hood and provides both unauthenticated and authenticated (crypto handshake) connection modes.
+The native Rust client (`mtp-client`) connects over WebTransport, secure WebSocket, or TLS/TCP. All three carry MTP messages and Pipes and support both authenticated and unauthenticated MTP sessions.
 
 ## Prerequisites
 
@@ -40,6 +40,7 @@ let config = ClientConfig::new("https://host.example.com:4433")
 |-------------------------|--------------------|------------------|---------------------------------------------|
 | `url`                   | `String`           | required         | Host URL (`https://host:port`)              |
 | `tls`                   | `ClientTlsConfig`  | `SystemRoots`    | `SystemRoots` or `PinnedPem(Vec<u8>)`       |
+| `allowed_transports`    | `TransportSet`     | `ALL`            | Protocols the client may try                |
 | `client_id`             | `u64`              | `0`              | Client identifier (for login)               |
 | `description`           | `Option<String>`   | `None`           | Optional label sent to host                 |
 | `policy`                | `Policy`           | default          | Transport policy (timeouts, send mode)      |
@@ -53,7 +54,19 @@ let config = ClientConfig::new("https://host.example.com:4433")
 
 ### TLS Certificate Handling
 
-`ClientTlsConfig::SystemRoots` is the default. Use `ClientTlsConfig::PinnedPem` or `ClientConfig::with_pinned_pem` for a supplied certificate chain. SPKI pinning and development or insecure transport configuration are available through lower-level transport APIs. See [Security](SECURITY.md) for trust models, certificate generation, rotation, and the insecure-mode gates.
+`ClientTlsConfig::SystemRoots` is the default. Use `ClientConfig::with_pinned_pem` for a supplied certificate chain or `with_pinned_spki_sha256` to pin the peer's public key. Every candidate applies the same trust configuration. See [Security](SECURITY.md).
+
+### Transport discovery
+
+For an HTTPS URL, MTP tries WebTransport first, then secure WebSocket on the same authority and path. Standalone native hosts also support TLS/TCP for the root path without a query. A WSS URL selects only WebSocket.
+
+Discovery checks the MTP opening on each candidate. A candidate with a fallback gets up to five seconds for this exchange, bounded by the configured read timeout. If the connection fails or stalls, the client can try the next transport. For login and registration, discovery ends after the client verifies the host challenge. The client sends the signed response once and returns explicit host rejections directly.
+
+Use `with_allowed_transports(TransportSet::WEB_TRANSPORT)` to require WebTransport, or collect specific `TransportProtocol` values into a `TransportSet`. Inspect the selected transport with `conn.sender.transport_protocol()`.
+
+WebSocket peers negotiate the `mtp-yamux-v1` subprotocol. Binary WebSocket messages carry consecutive bytes of a Yamux connection. TLS/TCP negotiates the same identifier through ALPN and carries Yamux bytes directly.
+
+Low-level callers can borrow the QUIC connection with `NativeConnection::as_webtransport()`. Use `try_into_webtransport()` to unwrap a native send or receive stream. On a TCP transport it returns the original stream, which the caller can continue using through the transport's byte I/O interface.
 
 ## Connecting
 

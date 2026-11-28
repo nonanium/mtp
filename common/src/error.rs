@@ -140,6 +140,17 @@ impl CommunicationError {
         }
     }
 
+    pub const fn is_transport_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout { .. }
+                | Self::Transport { .. }
+                | Self::ClosedByPeer
+                | Self::ConnectionLost
+                | Self::DeliveryUnknownAt { .. }
+        )
+    }
+
     pub const fn code(&self) -> CommunicationErrorCode {
         match self {
             Self::Timeout { .. } => CommunicationErrorCode::Timeout,

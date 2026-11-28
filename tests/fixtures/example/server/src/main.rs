@@ -39,7 +39,7 @@ async fn handle_pipe_loopback(
     request: mtp::pipes::PipeRequest<
         mtp::webserver::WebMtpSender,
         mtp::webserver::WebMtpReceiver,
-        mtp::webserver::H3TransportReceiver,
+        mtp::webserver::WebMtpRecvStream,
     >,
 ) -> Result<u64, Box<dyn std::error::Error>> {
     let pipe_id = request.id();

@@ -2,7 +2,7 @@
 
 #[cfg(feature = "pipes")]
 use crate::PipeId;
-use crate::{ConnectionHandle, NativeConnection};
+use crate::{ConnectionHandle, NativeConnection, TransportProtocol};
 use mtp_codec::{CommunicationValue, TypeMap};
 use mtp_common::{CommunicationError, PingId};
 pub use mtp_core::{
@@ -30,7 +30,14 @@ pub struct Sender {
 
 impl Sender {
     pub fn new(connection: Connection, handle: Arc<ConnectionHandle>, policy: Arc<Policy>) -> Self {
-        let connection = NativeConnection::new(connection);
+        Self::from_transport(NativeConnection::new(connection), handle, policy)
+    }
+
+    pub(crate) fn from_transport(
+        connection: NativeConnection,
+        handle: Arc<ConnectionHandle>,
+        policy: Arc<Policy>,
+    ) -> Self {
         Self {
             inner: GenericSender::new(connection.clone(), policy),
             connection,
@@ -78,6 +85,9 @@ impl Sender {
     pub fn handle(&self) -> &Arc<ConnectionHandle> {
         &self.handle
     }
+    pub fn transport_protocol(&self) -> TransportProtocol {
+        self.connection.transport_protocol()
+    }
     pub fn is_open(&self) -> bool {
         self.handle.is_open() && self.inner.is_open()
     }
@@ -100,19 +110,18 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new(connection: Connection, handle: Arc<ConnectionHandle>, policy: Arc<Policy>) -> Self {
-        Self {
-            inner: GenericReceiver::new(NativeConnection::new(connection), policy),
-            handle,
-        }
+        Self::from_transport(NativeConnection::new(connection), handle, policy)
     }
 
-    #[cfg(feature = "host")]
-    pub(crate) fn new_for_handshake(
-        connection: Connection,
+    pub(crate) fn from_transport(
+        connection: NativeConnection,
         handle: Arc<ConnectionHandle>,
         policy: Arc<Policy>,
     ) -> Self {
-        Self::new(connection, handle, policy)
+        Self {
+            inner: GenericReceiver::new(connection, policy),
+            handle,
+        }
     }
 
     pub async fn receive(&self) -> Result<CommunicationValue, CommunicationError> {

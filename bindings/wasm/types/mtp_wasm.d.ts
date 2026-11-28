@@ -1,6 +1,31 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export interface MTPMediaTrack {
+    readonly kind: "audio" | "video";
+    readonly codec: string;
+    readonly decoderConfig?: Uint8Array;
+}
+
+export interface MTPMediaFrame {
+    readonly timestampUs: bigint;
+    readonly keyframe: boolean;
+    readonly data: Uint8Array;
+}
+
+export type MTPMediaEvent =
+    | { readonly type: "frame"; readonly frame: MTPMediaFrame }
+    | { readonly type: "muted"; readonly muted: boolean };
+
+export function mtp_decode_media_event(video: boolean, record: Uint8Array): MTPMediaEvent;
+export function mtp_decode_media_track(record: Uint8Array): MTPMediaTrack;
+export function mtp_encode_media_frame(video: boolean, timestamp_us: bigint, keyframe: boolean, data: Uint8Array): Uint8Array;
+export function mtp_encode_media_mute(muted: boolean): Uint8Array;
+export function mtp_encode_media_track(video: boolean, codec: string, decoder_config: Uint8Array): Uint8Array;
+export function mtp_media_pipe_purpose(): number;
+export function mtp_media_record_limit(video?: boolean | null): number;
+export function mtp_relay_pipe_parameters(session: Uint8Array, initiator_id: bigint, responder_id: bigint, purpose: number, reverse: boolean): any;
+
 export interface ParsedEncryptedValue {
     kind: "encrypted";
     encryptionType: number;
@@ -68,6 +93,7 @@ export class ConnectionConfig {
     free(): void;
     [Symbol.dispose](): void;
     constructor(url: string);
+    set allowed_transports(value: string[]);
     client_id: bigint;
     get description(): string | undefined;
     set description(value: string);
@@ -87,6 +113,7 @@ export enum ConnectionState {
 export class PipeReader {
     private constructor();
     free(): void;
+    cancel(): void;
     [Symbol.dispose](): void;
     description(): string;
     pipe_id(): number;
@@ -152,6 +179,7 @@ export class WasmClient {
     readonly client_id: bigint;
     readonly ping_ms: number | undefined;
     readonly state: number;
+    readonly transport_protocol: string | undefined;
 }
 
 export class WasmEd25519Signer {

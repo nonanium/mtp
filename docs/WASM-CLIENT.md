@@ -4,12 +4,14 @@ The browser client is exposed through the `mtp` npm package. Most applications s
 
 ## Browser Compatibility
 
-The SDK requires the browser to expose `WebTransport`. `MTPClient.isSupported()` is the runtime check. A browser without WebTransport cannot connect through this client.
+For an `https://` endpoint, the SDK tries WebTransport first. If the connection fails or the MTP opening stalls, the SDK can try secure WebSocket on the same authority and path. An explicit `wss://` endpoint uses WebSocket directly. The host must enable the selected transport.
+
+During login and registration, discovery ends after the client verifies the host challenge. The client sends the signed response once and returns explicit host rejections directly.
 
 | Requirement | Check |
 | --- | --- |
-| WebTransport API | `MTPClient.isSupported()` |
-| Certificate trust | Browser validation or `serverCertificateHashes` |
+| WebTransport or WebSocket API | `MTPClient.isSupported()` |
+| Certificate trust | Browser validation, or `serverCertificateHashes` for WebTransport only |
 | Secure context | Serve the application from HTTPS where required by the browser |
 | Generated bindings | Run the Vite integration during development and build |
 
@@ -80,11 +82,11 @@ unsubscribe();
 client.disconnect();
 ```
 
-`MTPClient.isSupported()` checks whether the current browser exposes WebTransport:
+`MTPClient.isSupported()` checks whether the current browser exposes either transport API.
 
 ```typescript
 if (!MTPClient.isSupported()) {
-  throw new Error("WebTransport is not available in this browser");
+  throw new Error("MTP transports are unavailable in this browser");
 }
 ```
 
@@ -92,13 +94,14 @@ if (!MTPClient.isSupported()) {
 
 | Option | Default | Purpose |
 | --- | --- | --- |
-| `url` | Required | WebTransport endpoint. |
+| `url` | Required | HTTPS MTP endpoint or explicit WSS endpoint. |
 | `descriptor` | None | Client label sent during connection setup. |
 | `hostPublicKey` | None | Host public key bundle for authenticated login or registration. |
 | `credentials` | None | Existing client ID and serialized keyring. |
 | `credentialsStorageKey` | `mtp:credentials` | Key used by configured credential storage. |
 | `storage` | None | Sync or async credential storage adapter. |
-| `serverCertificateHashes` | Omitted | WebTransport certificate pins. |
+| `serverCertificateHashes` | Omitted | WebTransport certificate pins. Setting them disables browser WebSocket fallback because the WebSocket API cannot enforce these pins. |
+| `allowedTransports` | All available transports | Restrict discovery to `webtransport`, `websocket`, or `tls-tcp`. `tls-tcp` is native only. |
 | `maxMessageSize` | 16 MiB | Inbound and outbound frame limit. Values below frame overhead are rejected by the transport. |
 | `authTimeoutMs` | No SDK timeout | Login and registration timeout. `undefined` leaves the promise pending until transport or peer failure. |
 | `requestTimeoutMs` | 30 seconds | Default `request()` timeout. |
@@ -115,7 +118,7 @@ if (!MTPClient.isSupported()) {
 
 ## Differences from Native Client
 
-The browser SDK uses WebTransport and JavaScript promises. The native client uses Rust futures, direct QUIC configuration, and `MTPConnection` handles. Browser pipes expose promise-based readers and writers; native pipes implement Tokio I/O traits.
+The browser SDK uses JavaScript promises. The native client uses Rust futures and `MTPConnection` handles. Browser pipes expose promise-based readers and writers. Native pipes implement Tokio I/O traits.
 
 ### Native and Browser Credential Persistence
 
@@ -397,7 +400,7 @@ await client.connect();
 
 - `connect()` opens a connection. If credentials include a `clientId` and `hostPublicKey` is available, it uses authenticated login; otherwise it uses unauthenticated connect.
 - `register()` performs authenticated registration and persists the assigned client ID when storage is configured.
-- `disconnect()` stops protocol pings and closes the underlying WebTransport session.
+- `disconnect()` stops protocol pings and closes the underlying transport session.
 
 For certificate pinning, pass WebTransport certificate hashes:
 
@@ -416,7 +419,7 @@ If hashes are omitted, the browser uses its normal TLS root store.
 
 ## Streams
 
-The browser client uses one WebTransport session per `MTPClient` instance.
+The browser client uses one transport session per `MTPClient` instance.
 `send()`, `request()`, and `subscribe()` all operate over that session; the SDK does not expose browser stream objects directly.
 
 Use the normal message APIs to send and receive over that session:
@@ -433,9 +436,9 @@ await client.send("SomeType", { value: "hello" });
 unsubscribe();
 ```
 
-Internally, each outbound MTP frame is written to a new WebTransport unidirectional stream as a four-byte big-endian length followed by the frame, then that stream is closed. Incoming frames are read from the session's incoming unidirectional streams. The reader accepts both one-frame streams and native peers that place several frames on a persistent stream, so browser and native clients interoperate without stream configuration.
+The browser client writes each outbound MTP frame to a new unidirectional stream as a four-byte big-endian length followed by the frame, then closes that stream. On WebSocket, Yamux supplies the streams. The reader accepts both one-frame streams and native peers that place several frames on a persistent stream.
 
-The SDK owns stream lifetime and framing. Do not create browser streams for MTP frames yourself through the SDK. For direct generated bindings, use `client.raw.client` or import `WasmClient` from `mtp/raw`; a `WasmClient` still owns one active WebTransport session, so create another instance for an independent connection.
+The SDK owns stream lifetime and framing. For direct generated bindings, use `client.raw.client` or import `WasmClient` from `mtp/raw`. Create another `WasmClient` for an independent connection.
 
 ## Sending, Requests, Subscriptions, And Pings
 
@@ -542,7 +545,7 @@ Use `pings: true` for the default interval.
 
 ## Pipes
 
-Pipes are byte-oriented streams over WebTransport. The `PipeRequest` type and
+Pipes are byte-oriented streams within the MTP connection. The `PipeRequest` type and
 description are clear transport metadata; raw stream bytes are not protected
 by MTP. For sensitive calls, files, or application streams, wrap the accepted
 pipe with `MTPEncryptedPipeWriter` or `MTPEncryptedPipeReader`.
@@ -654,7 +657,7 @@ console.log(reader.pipeId, reader.description);
 4. The initiator's `handle.wait()` resolves with a `PipeWriter` bound to that stream. Sensitive applications then perform their signed/encrypted session-key setup and construct an encrypted record wrapper.
 5. If the receiver calls `denyPipe(pipeId)`, `handle.wait()` resolves with `null`.
 
-Pipes share the same WebTransport session as message frames; they do not need a separate connection.
+Pipes and message frames share the same transport session.
 
 ## Logger events
 
@@ -845,8 +848,8 @@ if (writer) {
 }
 ```
 
-A `WasmClient` manages one active WebTransport session. Create a new instance for independent connections, and call `free()` or `[Symbol.dispose]()` on raw WASM objects when you want to release memory eagerly.
+A `WasmClient` manages one active transport session. Create a new instance for independent connections, and call `free()` or `[Symbol.dispose]()` on raw WASM objects to release memory eagerly.
 
 ### State Management
 
-A `WasmClient` owns one active WebTransport session. Create a separate client for each independent connection. Call `free()` or `[Symbol.dispose]()` on raw WASM objects when the application no longer needs them. SDK session and encrypted secret persistence are documented in [Security](SECURITY.md#browser-end-to-end-encryption).
+SDK session and encrypted secret persistence are documented in [Security](SECURITY.md#browser-end-to-end-encryption).

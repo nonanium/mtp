@@ -1,6 +1,6 @@
 # MTP Pipes
 
-Pipes are unidirectional QUIC/WebTransport streams. The transport primitive is
+Pipes are unidirectional streams within an MTP connection. The stream is
 byte-oriented, but raw pipe bytes are not confidential or authenticated by
 MTP. The creator sends a `PipeRequest` communication value, the peer accepts
 or rejects it, and an application that carries sensitive data must place the
@@ -53,7 +53,7 @@ the signature, and checks every expected field before returning the record
 reader. The offer is bounded and separately framed from application records.
 
 The helpers then return `EncryptedPipeWriter`/`EncryptedPipeReader` (or their
-browser equivalents) without changing the raw QUIC/WebTransport adapter. The
+browser equivalents) over the selected transport. The
 context contains the unique pipe/session identity, endpoint identities,
 direction, and application protocol purpose. Do not derive the initial chain
 key from the clear description or pipe ID alone.
@@ -120,8 +120,8 @@ Normal messages and pipe requests share the transport and must pass through the 
 ## Closing a Pipe
 
 The creator closes a successful encrypted pipe with `EncryptedPipeWriter::finish`
-or the browser writer's `close`; this authenticates `FINAL` and then sends a
-QUIC FIN. Use `abort` when the peer should discard the stream immediately; this
+or the browser writer's `close`. This authenticates `FINAL` and then finishes
+the transport stream. Use `abort` when the peer should discard the stream immediately. This
 resets the stream and the reader receives an error instead of a clean EOF.
 Dropping the connection closes all active pipes. Raw pipe FIN is not an
 authenticated application completion signal.
@@ -141,68 +141,142 @@ The accepting side closes its reader by consuming it or dropping it. A reader do
 
 Native applications use the pipe APIs on `MTPConnection`; browser applications use the SDK methods in [WASM Client](WASM-CLIENT.md#pipes). With native pipes enabled, normal messages and pipe requests must be read through the connection facade so the dispatcher can route each event to the correct queue.
 
-## Native File Upload and Processing
+## Native file transfer
 
-The creator streams a file in encrypted records. The accepting side processes
-each decrypted chunk without buffering the complete file. The `session_key`
-below is obtained from the authenticated pipe-establishment protocol:
+`mtp::pipes::file` requires the umbrella crate's `pipes` and `crypto` features.
+Open one pipe in each direction and establish both encrypted sessions with
+the same fresh session ID and `FILE_PIPE_PURPOSE`. Use `FILE_DATA_DIRECTION`
+for records from the sender and `FILE_CONTROL_DIRECTION` for replies from the
+receiver. Authenticate both directions against the intended peers' keys.
 
-```rust
-// Client
-use mtp_native::{PipeSessionParameters, initiate_pipe_session};
-use tokio::io::AsyncReadExt;
-
-let handle = conn.create_pipe("file-upload").await?;
-let pipe_id = handle.pipe_id();
-if let Some(writer) = handle.wait().await? {
-    let params = PipeSessionParameters::new(
-        format!("file-upload/{pipe_id}"), pipe_id, own_client_id, host_client_id, 0x40, 0,
-    )?;
-    let mut writer = initiate_pipe_session(
-        writer.into_inner(), params, &own_keyring, &host_public_bundle,
-    ).await?;
-    let mut file = tokio::fs::File::open("input.bin").await?;
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let count = file.read(&mut buffer).await?;
-        if count == 0 {
-            break;
-        }
-        writer.write_record(&buffer[..count]).await?;
-    }
-    writer.finish().await?;
-}
-```
+The sender opens a seekable file and leaves it unchanged during the transfer.
 
 ```rust
-// Host
-use mtp_native::{PipeSessionParameters, accept_pipe_session};
-use sha2::{Digest, Sha256};
+use mtp::pipes::file::send_file;
 
-// The streaming digest below requires `sha2` as a direct application dependency.
-
-while let Ok(request) = conn.receive_pipe().await {
-    if request.description() != "file-upload" {
-        request.deny().await?;
-        continue;
-    }
-
-    let pipe_id = request.id();
-    let reader = request.accept().await?;
-    let params = PipeSessionParameters::new(
-        format!("file-upload/{pipe_id}"), pipe_id, client_id, own_client_id, 0x40, 0,
-    )?;
-    let mut reader = accept_pipe_session(
-        reader.into_inner(), &params, &own_keyring, &client_public_bundle,
-    ).await?;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = reader.read_record().await? {
-        hasher.update(&chunk);
-        process_chunk(&chunk).await?;
-    }
-    let digest = hasher.finalize();
-    println!("processed upload with digest {digest:x}");
-}
+let mut source = tokio::fs::File::open(source_path).await?;
+let summary = send_file(&mut source, data_writer, control_reader).await?;
 ```
 
-Send completion metadata as an ordinary MTP message after the reader observes EOF. A stream FIN means the writer finished; it does not authenticate file contents or provide a digest.
+The receiver chooses an exclusively owned staging path, the final path and a
+maximum file size. The receiver can reuse the same staging file after an
+interrupted transfer by establishing a fresh encrypted session.
+
+```rust
+use mtp::pipes::file::receive_file;
+
+let mut staging = tokio::fs::OpenOptions::new()
+    .create(true)
+    .truncate(false)
+    .read(true)
+    .write(true)
+    .open(staging_path)
+    .await?;
+let summary = receive_file(&mut staging, max_file_bytes, data_reader, control_writer).await?;
+drop(staging);
+tokio::fs::rename(staging_path, destination_path).await?;
+```
+
+The encrypted file header carries the file size. The sender then sends the
+SHA-256 hash of each 1 MiB segment in order, with a shorter final segment
+when needed. The receiver keeps matching bytes and requests replacements for
+missing or mismatched bytes. It validates each replacement before writing it
+and verifies it again on readback. It requests up to three replacements per
+segment. An encrypted record authentication failure ends the session.
+
+The receiver compares the complete SHA-256 digest, verifies the encrypted
+final record, truncates and syncs the staging file, then sends its encrypted
+verification acknowledgement and final record. Both endpoints return the verified
+size and digest. A relay sees encrypted records and can observe their sizes
+and timing.
+
+`send_file` uses the v1 wire format. Call `send_file_pipelined` after
+establishing that the receiver supports v2. `receive_file` accepts both
+versions from the encrypted file header.
+
+In v2, the sender sends the hashes for up to eight consecutive segments
+together. The receiver requests missing segments with a one-byte bitmap.
+Bit zero identifies the first segment in the window. The sender sends the
+requested segments in order, and the receiver retries only the segments
+that failed validation. A zero bitmap acknowledges the verified window.
+After the third repair round, a nonzero bitmap ends the transfer.
+Each endpoint buffers at most 8 MiB of file data per transfer, plus the
+buffers used to read and write one encrypted record. Staging files work
+across both versions.
+
+## Voice and video tracks
+
+Open one encrypted pipe per outgoing audio or video track. Each track carries
+its codec identifier, optional decoder configuration, and encoded frames with
+presentation timestamps in microseconds. Send frames in codec decode order.
+The Rust and TypeScript APIs use the same on-wire format.
+
+In Rust, establish the pipe with `mtp::pipes::media::MEDIA_PIPE_PURPOSE`. Use
+`MediaTrackWriter::open` to send the descriptor, `send_frame` to stream
+frames, and `finish` to close the track with an authenticated final record.
+`MediaTrackReader::open` receives the descriptor before `next_event`
+delivers frames and mute changes. Assign the same `MediaDeafen` to the call's
+audio readers with `with_deafen` to control incoming audio together.
+Clone a track's `cancellation()` handle and call `cancel()` to interrupt
+pending I/O. A cancelled track requires a fresh pipe.
+
+Browser and Tauri SDK clients can open and accept tracks directly.
+
+```ts
+import { MTPMediaDeafen, MTPMediaTrackReader, MTPMediaTrackWriter } from "mtp";
+
+const audio = await MTPMediaTrackWriter.create(client, {
+  recipientId,
+  recipientPublicKey,
+}, { kind: "audio", codec: "opus" });
+await audio?.sendFrame({ timestampUs, keyframe: false, data: encodedAudio });
+await audio?.setMuted(true);
+
+const deafen = new MTPMediaDeafen();
+const incoming = await MTPMediaTrackReader.accept(client, request, {
+  senderId,
+  senderPublicKey,
+}, deafen);
+const event = await incoming.nextEvent();
+deafen.deafened = true;
+```
+
+Mute stops new frames on the outgoing track and sends an ordered state change
+to the receiver. Send a keyframe when opening or unmuting a video track. Deafen
+discards authenticated incoming audio while video continues. Flush audio
+already queued for playback when deafening.
+
+The application owns capture, encoding, decoding, and playback. Pipes deliver
+frames in order and apply backpressure. Await each send and use separate
+receive loops for audio and video. In the SDK, call `close` for an
+authenticated end of track. Call `abort` on the writer or `dispose` on the
+reader to interrupt a pending record operation and release the pipe.
+
+## Relaying encrypted pipes
+
+A relay runs an MTP connection to each endpoint. Its routing policy selects
+the destination and authorizes the request before opening an outgoing pipe.
+Pass the incoming request and outgoing handle to `mtp::pipes::relay::relay_pipe`.
+The relay waits for the destination to accept, then accepts the incoming pipe
+and forwards bytes with backpressure. For bidirectional transfers, run one
+forwarding operation in each direction.
+
+The endpoints agree on a fresh random 32-byte session ID via authenticated
+signaling and resolve each other's trusted public keys. Construct the same
+`RelayPipeSession` on each endpoint with that ID, the initiator and responder
+IDs, and the application purpose. The initiator passes `forward()` to
+`initiate_pipe_session` and the responder passes it to `accept_pipe_session`.
+Use `reverse()` in the opposite direction. These parameters bind records to an
+end-to-end logical pipe ID. Transport-level pipe IDs are assigned on each hop.
+
+In the SDK, open the hop pipes with `createPipe` and `acceptPipe`, then call
+`initiateMTPRelayedPipeSession` and `acceptMTPRelayedPipeSession` with the
+agreed IDs and purpose. Use direction `0` from the initiator to the responder
+and `1` for the reverse. For media, pass the resulting encrypted pipes to
+`MTPMediaTrackWriter.open` or `MTPMediaTrackReader.open`.
+
+Use generic descriptions or opaque routing tokens on the hop requests. The
+relay can observe those descriptions, the connections, record lengths, and
+timing. Only the endpoints hold the keys for the offers and records. A relay
+can interrupt delivery. The receiving endpoint checks record authentication
+and requires the authenticated final record to detect a truncated transfer.

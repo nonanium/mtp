@@ -5,6 +5,8 @@ use wasm_bindgen::prelude::*;
 pub struct ConnectionConfig {
     pub(crate) url: String,
     pub(crate) server_certificate_hashes: Option<Vec<String>>,
+    pub(crate) allow_web_transport: bool,
+    pub(crate) allow_web_socket: bool,
     pub(crate) client_id: u64,
     pub(crate) max_message_size: u32,
     pub(crate) require_pq: bool,
@@ -25,6 +27,8 @@ impl ConnectionConfig {
         Self {
             url,
             server_certificate_hashes: None,
+            allow_web_transport: true,
+            allow_web_socket: true,
             client_id: 0,
             max_message_size: 16 * 1024 * 1024,
             require_pq: true,
@@ -50,6 +54,22 @@ impl ConnectionConfig {
     #[wasm_bindgen(setter)]
     pub fn set_server_certificate_hashes(&mut self, hashes: Vec<String>) {
         self.server_certificate_hashes = Some(hashes);
+    }
+
+    #[wasm_bindgen(setter)]
+    pub fn set_allowed_transports(&mut self, allowed: Vec<String>) -> Result<(), JsValue> {
+        if allowed.is_empty()
+            || allowed
+                .iter()
+                .any(|name| !matches!(name.as_str(), "webtransport" | "websocket" | "tls-tcp"))
+        {
+            return Err(crate::error::js_error(
+                "expected webtransport, websocket, or tls-tcp in allowed transports",
+            ));
+        }
+        self.allow_web_transport = allowed.iter().any(|name| name == "webtransport");
+        self.allow_web_socket = allowed.iter().any(|name| name == "websocket");
+        Ok(())
     }
 
     #[wasm_bindgen(setter)]

@@ -2,7 +2,6 @@
 // live in private child modules below.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::collections::VecDeque;
 use std::rc::Rc;
 
 use futures_channel::oneshot;
@@ -85,8 +84,7 @@ pub struct WasmClient {
     attempt_transport: Rc<RefCell<Option<WasmTransport>>>,
     connection_generation: Rc<Cell<u32>>,
     state: Rc<Cell<ConnectionState>>,
-    pending_state_callbacks: Rc<RefCell<VecDeque<ConnectionState>>>,
-    state_callback: Closure<dyn FnMut()>,
+    state_callback: js_sys::Function,
     pub(crate) on_message: js_sys::Function,
     pub(crate) on_error: js_sys::Function,
     subscriptions: Rc<RefCell<HashMap<u32, (String, js_sys::Function)>>>,
@@ -112,23 +110,12 @@ impl WasmClient {
         on_error: Option<js_sys::Function>,
     ) -> Self {
         let noop = || js_sys::Function::new_no_args("");
-        let on_state_change = on_state_change.unwrap_or_else(noop);
-        let pending_state_callbacks = Rc::new(RefCell::new(VecDeque::new()));
-        let callback_queue = pending_state_callbacks.clone();
-        let callback = on_state_change.clone();
-        let state_callback = Closure::wrap(Box::new(move || {
-            let state = callback_queue.borrow_mut().pop_front();
-            if let Some(state) = state {
-                let _ = callback.call1(&JsValue::NULL, &JsValue::from(state as u8));
-            }
-        }) as Box<dyn FnMut()>);
         Self {
             transport: Rc::new(RefCell::new(None)),
             attempt_transport: Rc::new(RefCell::new(None)),
             connection_generation: Rc::new(Cell::new(0)),
             state: Rc::new(Cell::new(ConnectionState::Disconnected)),
-            pending_state_callbacks,
-            state_callback,
+            state_callback: on_state_change.unwrap_or_else(noop),
             on_message: on_message.unwrap_or_else(noop),
             on_error: on_error.unwrap_or_else(noop),
             subscriptions: Rc::new(RefCell::new(HashMap::new())),
@@ -145,7 +132,10 @@ impl WasmClient {
         }
     }
     pub fn is_supported() -> bool {
-        js_sys::Reflect::has(&js_sys::global(), &JsValue::from_str("WebTransport")).unwrap_or(false)
+        ["WebTransport", "WebSocket"].into_iter().any(|name| {
+            js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str(name))
+                .is_ok_and(|constructor| constructor.is_function())
+        })
     }
 
     #[wasm_bindgen(getter)]
@@ -156,6 +146,14 @@ impl WasmClient {
     #[wasm_bindgen(getter)]
     pub fn ping_ms(&self) -> Option<f64> {
         self.ping_ms.get()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn transport_protocol(&self) -> Option<String> {
+        if self.state.get() != ConnectionState::Connected {
+            return None;
+        }
+        Some(self.transport.borrow().as_ref()?.protocol().to_owned())
     }
 
     #[wasm_bindgen(getter)]

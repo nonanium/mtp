@@ -6,6 +6,11 @@ pub(crate) fn unexpected_response_type_error(
     expected_type: mtp_codec::CommunicationTypeId,
     response: &CommunicationValue,
 ) -> CommunicationError {
+    if response.get_data(DataType::Connected) == Some(&DataValue::BoolFalse)
+        && let Some(message) = response.get_str(DataType::ErrorMessage)
+    {
+        return CommunicationError::AuthenticationFailed(message.to_owned());
+    }
     CommunicationError::AuthenticationFailed(format!(
         "unexpected response type during {context}: expected {:?}, got {:?}; parsed {}",
         expected_type,

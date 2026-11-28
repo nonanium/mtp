@@ -2,10 +2,11 @@ use crate::{
     HttpRequest, HttpResponse, Router, RouterError, WebMTPConnection, WebServerError,
     h3::{DriverConfig, run_driver},
     tcp::{TcpDriverConfig, run_driver as run_tcp_driver},
+    websocket::WebSocketAdmission,
 };
 use http::Method;
 use mtp_common::CommunicationError;
-use mtp_host::HostConfig;
+use mtp_host::{HostConfig, TransportProtocol};
 use rustls::pki_types::{PrivateKeyDer, pem::PemObject};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -207,7 +208,7 @@ impl WebServerConfig {
     }
 }
 
-/// A combined HTTPS, HTTP/3, and WebTransport server.
+/// A combined HTTPS, HTTP/3, WebTransport, and WebSocket server.
 ///
 /// One task owns the Quinn endpoint and dispatches all HTTP/3 requests.  This
 /// is the required ownership model for adding WebTransport MTP sessions on the
@@ -260,6 +261,7 @@ impl MTPWebServer {
         let (mtp_tx, mtp_incoming) = tokio::sync::mpsc::channel(web_config.max_connections.max(1));
         let (shutdown_tx, shutdown_rx) = watch::channel(());
         let connection_semaphore = Arc::new(Semaphore::new(web_config.max_connections));
+        let mtp_sessions = Arc::new(Semaphore::new(web_config.max_connections));
         let auth_semaphore = Arc::new(Semaphore::new(web_config.max_connections));
         let request_semaphore = web_config
             .max_concurrent_requests
@@ -272,11 +274,9 @@ impl MTPWebServer {
             max_request_body: web_config.max_request_body,
             request_timeout: web_config.request_timeout,
             drain_timeout: web_config.drain_timeout,
-            send_pongs: host_config.send_pongs,
-            policy: host_config.policy,
-            host_config,
+            host_config: host_config.clone(),
             metrics: web_config.metrics.clone(),
-            auth_semaphore,
+            auth_semaphore: auth_semaphore.clone(),
             max_concurrent_requests_per_connection: web_config
                 .max_concurrent_requests_per_connection,
             max_concurrent_webtransport_requests_per_session: web_config
@@ -287,11 +287,22 @@ impl MTPWebServer {
         let quic_driver = tokio::spawn(run_driver(
             driver_endpoint,
             driver_config,
-            mtp_tx,
+            mtp_tx.clone(),
             connection_semaphore,
+            mtp_sessions.clone(),
             shutdown_rx.clone(),
         ));
         let tcp_driver = tcp_listener.zip(tcp_tls).map(|(listener, tls)| {
+            let websocket = host_config
+                .allowed_transports
+                .contains(TransportProtocol::WebSocket)
+                .then_some(WebSocketAdmission {
+                    path: web_config.mtp_path,
+                    host_config,
+                    mtp_sessions,
+                    auth: auth_semaphore,
+                    incoming: mtp_tx,
+                });
             tokio::spawn(run_tcp_driver(
                 listener,
                 tls,
@@ -304,6 +315,7 @@ impl MTPWebServer {
                     max_connections: web_config.max_tcp_connections,
                     metrics,
                     request_semaphore,
+                    websocket,
                 },
                 shutdown_rx,
             ))
@@ -331,9 +343,8 @@ impl MTPWebServer {
 
     /// Signal the server to shut down gracefully.
     ///
-    /// Stops accepting new QUIC connections, waits for the driver task to
-    /// finish its accept loop, then allows a configurable drain period for
-    /// in-flight requests to complete before closing the endpoint.
+    /// Stops accepting new connections and allows a configurable drain period
+    /// for in-flight requests before closing the listeners.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(());
         if let Some(driver) = self.quic_driver.take() {
@@ -346,7 +357,7 @@ impl MTPWebServer {
             .close(quinn::VarInt::from_u32(0), b"mtp-webserver shutdown");
     }
 
-    /// Stop accepting new QUIC connections and wait briefly for the driver to stop.
+    /// Stop accepting connections and cancel both listeners.
     pub async fn close(mut self) {
         self.endpoint
             .close(quinn::VarInt::from_u32(0), b"mtp-webserver shutdown");

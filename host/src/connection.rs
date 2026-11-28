@@ -56,11 +56,10 @@ pub struct MTPConnection<
     pub codec: VersionedCodec,
     pub sender: S,
     pub receiver: R,
-    /// The WebTransport request path used to establish this connection.
+    /// The HTTP request path used to establish this connection.
     ///
-    /// Legacy `MTPHost` connections do not have an HTTP router in front of
-    /// them, so they always use the root path.  Alternative hosts can retain
-    /// the CONNECT request path when constructing an MTP connection.
+    /// Standalone `MTPHost` connections use the root path. Hosts that route
+    /// HTTP requests can retain the configured MTP path.
     pub path: String,
     /// The address of the peer that established this connection, when exposed
     /// by the underlying transport.

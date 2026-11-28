@@ -105,23 +105,19 @@ pub fn configure_client_pinned_hash(
     expected_hash: [u8; 32],
     policy: &Policy,
 ) -> Result<WTransportClientConfig, CommunicationError> {
+    crate::client::webtransport_tls(pinned_tls(expected_hash)?, policy)
+}
+
+pub(crate) fn pinned_tls(
+    expected_hash: [u8; 32],
+) -> Result<RustlsClientConfig, CommunicationError> {
     mtp_crypto::ensure_crypto_provider();
     let verifier = PinnedCertVerifier::new(expected_hash).map_err(|e| {
         CommunicationError::Other(format!("failed to configure certificate pinning: {e}"))
     })?;
 
-    let mut tls_config = RustlsClientConfig::builder()
+    Ok(RustlsClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-
-    tls_config.alpn_protocols = vec![b"h3".to_vec()];
-
-    Ok(WTransportClientConfig::builder()
-        .with_bind_default()
-        .with_custom_tls(tls_config)
-        .keep_alive_interval(policy.keep_alive_interval)
-        .max_idle_timeout(policy.max_idle_timeout)
-        .map_err(|e| CommunicationError::Other(e.to_string()))?
-        .build())
+        .with_no_client_auth())
 }

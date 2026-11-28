@@ -83,6 +83,11 @@ impl<R> PipeReader<R> {
 
 impl<S: crate::TransportSendStream + Unpin> PipeWriter<S> {
     pub async fn finish(mut self) -> Result<(), mtp_common::CommunicationError> {
+        self.finish_in_place().await
+    }
+
+    /// Finish while retaining ownership so cancellation can reset the transport.
+    pub async fn finish_in_place(&mut self) -> Result<(), mtp_common::CommunicationError> {
         self.stream.finish().await
     }
 

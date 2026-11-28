@@ -7,9 +7,11 @@ edition.workspace = true
 mtp-codec.workspace = true
 mtp-common.workspace = true
 async-trait = "0.1"
+futures-util = { version = "0.3", features = ["io"], optional = true }
 tokio = { version = "1", features = ["io-util", "rt", "sync", "time", "macros"] }
 tracing = "0.1"
 web-time = "1"
+yamux = { version = "0.14.1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio_with_wasm = { version = "0.9", features = ["rt", "sync", "time", "macros"] }
@@ -17,6 +19,7 @@ tokio_with_wasm = { version = "0.9", features = ["rt", "sync", "time", "macros"]
 [features]
 test-helpers = []
 pipes = ["mtp-common/pipes", "mtp-codec/pipes"]
+multiplexed = ["dep:futures-util", "dep:yamux"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

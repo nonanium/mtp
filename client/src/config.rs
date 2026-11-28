@@ -1,6 +1,6 @@
 use tokio::time::Duration;
 
-pub use mtp_native::Policy;
+pub use mtp_native::{Policy, TransportProtocol, TransportSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClientTlsConfig {
@@ -12,6 +12,7 @@ pub enum ClientTlsConfig {
 pub struct ClientConfig {
     pub url: String,
     pub tls: ClientTlsConfig,
+    pub allowed_transports: TransportSet,
     pub client_id: u64,
     pub description: Option<String>,
     pub policy: Policy,
@@ -31,6 +32,7 @@ impl ClientConfig {
         Self {
             url: url.into(),
             tls: ClientTlsConfig::SystemRoots,
+            allowed_transports: TransportSet::default(),
             client_id: 0,
             description: None,
             policy: Policy::default(),
@@ -48,6 +50,11 @@ impl ClientConfig {
 
     pub fn with_tls(mut self, tls: ClientTlsConfig) -> Self {
         self.tls = tls;
+        self
+    }
+
+    pub fn with_allowed_transports(mut self, allowed_transports: TransportSet) -> Self {
+        self.allowed_transports = allowed_transports;
         self
     }
 

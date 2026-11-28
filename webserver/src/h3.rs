@@ -14,8 +14,6 @@ pub(crate) struct DriverConfig {
     pub(crate) max_request_body: usize,
     pub(crate) request_timeout: Duration,
     pub(crate) drain_timeout: Duration,
-    pub(crate) send_pongs: bool,
-    pub(crate) policy: mtp_native::Policy,
     pub(crate) host_config: Arc<HostConfig>,
     pub(crate) metrics: Option<Arc<dyn WebServerMetrics>>,
     pub(crate) auth_semaphore: Arc<Semaphore>,
@@ -30,6 +28,7 @@ pub(crate) async fn run_driver(
     config: DriverConfig,
     mtp_tx: tokio::sync::mpsc::Sender<Result<WebMTPConnection, mtp_host::AcceptError>>,
     connection_semaphore: Arc<Semaphore>,
+    mtp_sessions: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<()>,
 ) {
     let DriverConfig {
@@ -38,8 +37,6 @@ pub(crate) async fn run_driver(
         max_request_body,
         request_timeout,
         drain_timeout,
-        send_pongs,
-        policy,
         host_config,
         metrics,
         auth_semaphore,
@@ -76,15 +73,12 @@ pub(crate) async fn run_driver(
                 let router = router.clone();
                 let mtp_path = mtp_path.clone();
                 let mtp_tx = mtp_tx.clone();
+                let mtp_sessions = mtp_sessions.clone();
                 let metrics = metrics.clone();
                 let host_config = host_config.clone();
                 let auth_semaphore = auth_semaphore.clone();
                 let request_semaphore = request_semaphore.clone();
                 connection_tasks.spawn(async move {
-                    // The permit normally lives for this HTTP/3 connection.
-                    // For an MTP session it is moved into the resulting
-                    // connection so the limit covers the session lifetime.
-                    let mut connection_permit = Some(permit);
                     let connect_start = std::time::Instant::now();
                     let connection = match incoming.await {
                         Ok(connection) => connection,
@@ -99,7 +93,7 @@ pub(crate) async fn run_driver(
                     builder.enable_datagram(true);
                     builder.max_webtransport_sessions(max_webtransport_sessions as u64);
                     let mut h3 = match builder
-                        .build(h3_quinn::Connection::new(connection.clone()))
+                        .build(mtp_h3::QuinnConnection::new(connection.clone()))
                         .await
                     {
                         Ok(connection) => connection,
@@ -138,7 +132,8 @@ pub(crate) async fn run_driver(
                             }
                         };
                         if request.method() == http::Method::CONNECT && request.uri().path() == mtp_path {
-                            if request.extensions().get::<h3::ext::Protocol>()
+                            if !host_config.allowed_transports.contains(mtp_host::TransportProtocol::WebTransport)
+                                || request.extensions().get::<h3::ext::Protocol>()
                                 != Some(&h3::ext::Protocol::WEB_TRANSPORT)
                             {
                                 let _ = stream
@@ -152,6 +147,16 @@ pub(crate) async fn run_driver(
                                 let _ = stream.finish().await;
                                 continue;
                             }
+                            let (Ok(connection_guard), Ok(mtp_queue_permit)) = (
+                                mtp_sessions.clone().try_acquire_owned(),
+                                mtp_tx.clone().try_reserve_owned(),
+                            ) else {
+                                let _ = write_response(
+                                    &mut stream,
+                                    HttpResponse::new(StatusCode::SERVICE_UNAVAILABLE),
+                                ).await;
+                                continue;
+                            };
                             let session = match h3_webtransport::server::WebTransportSession::accept(
                                 request, stream, h3,
                             )
@@ -168,7 +173,7 @@ pub(crate) async fn run_driver(
                                 session_id = ?session.session_id(),
                                 "accepted WebTransport MTP session"
                             );
-                            let session_task = tokio::spawn(run_session_requests(
+                            let requests = run_session_requests(
                                 session.clone(),
                                 router.clone(),
                                 max_request_body,
@@ -177,41 +182,23 @@ pub(crate) async fn run_driver(
                                 remote_addr,
                                 Arc::new(Semaphore::new(max_concurrent_webtransport_requests_per_session)),
                                 request_semaphore.clone(),
-                            ));
-                            let mtp_tx = mtp_tx.clone();
-                            let mtp_queue_permit = match mtp_tx.clone().try_reserve_owned() {
-                                Ok(permit) => permit,
-                                Err(_) => {
-                                    tracing::debug!(
-                                        "rejecting MTP session because the application queue is full"
-                                    );
-                                    connection.close(
-                                        quinn::VarInt::from_u32(0),
-                                        b"mtp application queue is full",
-                                    );
-                                    session_task.abort();
-                                    return;
-                                }
-                            };
-                            let auth_semaphore = auth_semaphore.clone();
-                            let host_config = host_config.clone();
-                            let connection_guard = connection_permit.take();
-                            let connection = connection.clone();
-                            let close_connection = connection.clone();
+                            );
+                            let session_task = tokio::spawn(async move {
+                                let _quic_permit = permit;
+                                requests.await;
+                            });
                             let result = accept_web_connection(
-                                    session,
-                                    mtp_path,
-                                    connection,
-                                    send_pongs,
-                                    policy,
-                                    host_config,
-                                    auth_semaphore,
-                                    connection_guard,
-                                    session_task,
-                                )
-                                .await;
+                                session,
+                                mtp_path,
+                                connection.clone(),
+                                host_config,
+                                &auth_semaphore,
+                                connection_guard,
+                                session_task,
+                            )
+                            .await;
                             if result.is_err() {
-                                close_connection.close(quinn::VarInt::from_u32(0), b"mtp handshake failed");
+                                connection.close(quinn::VarInt::from_u32(0), b"mtp handshake failed");
                             }
                             mtp_queue_permit.send(result);
                             return;
@@ -304,7 +291,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 async fn run_session_requests(
-    session: Arc<h3_webtransport::server::WebTransportSession<h3_quinn::Connection, Bytes>>,
+    session: Arc<mtp_h3::Session<mtp_h3::QuinnConnection>>,
     router: Router,
     max_request_body: usize,
     request_timeout: Duration,

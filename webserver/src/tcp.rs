@@ -1,3 +1,4 @@
+use crate::websocket::{WebSocketAdmission, WebSocketUpgrade};
 use crate::{HttpRequest, HttpResponse, Router, WebServerError, WebServerMetrics};
 use bytes::Bytes;
 use http::{Request, Response, header::CONTENT_LENGTH};
@@ -7,13 +8,13 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::{
-    rt::{TokioExecutor, TokioIo},
+    rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto::Builder,
 };
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
+    net::{TcpListener, TcpStream},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::JoinSet,
 };
 use tokio_rustls::TlsAcceptor;
@@ -28,6 +29,7 @@ pub(crate) struct TcpDriverConfig {
     pub max_connections: usize,
     pub metrics: Option<Arc<dyn WebServerMetrics>>,
     pub request_semaphore: Option<Arc<Semaphore>>,
+    pub websocket: Option<WebSocketAdmission>,
 }
 
 pub(crate) async fn run_driver(
@@ -37,70 +39,31 @@ pub(crate) async fn run_driver(
     mut shutdown_rx: watch::Receiver<()>,
 ) {
     let permits = Arc::new(Semaphore::new(config.max_connections));
+    let config = Arc::new(config);
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = shutdown_rx.changed() => break,
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = result {
+                    tracing::warn!(%error, "HTTPS connection task failed");
+                }
+            }
             accepted = listener.accept() => {
                 let Ok((stream, remote_addr)) = accepted else { break };
                 let Ok(permit) = permits.clone().try_acquire_owned() else {
                     tracing::debug!(%remote_addr, "rejecting TCP connection at configured connection limit");
                     continue;
                 };
-                let acceptor = TlsAcceptor::from(tls.clone());
-                let router = config.router.clone();
-                let metrics = config.metrics.clone();
-                let timeout = config.request_timeout;
-                let body_limit = config.max_request_body;
-                let handshake_timeout = config.tls_handshake_timeout;
-                let request_semaphore = config.request_semaphore.clone();
-                let connection_shutdown = shutdown_rx.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let started = std::time::Instant::now();
-                    let tls_stream = match tokio::time::timeout(handshake_timeout, acceptor.accept(stream)).await {
-                        Ok(Ok(stream)) => stream,
-                        Ok(Err(error)) => {
-                            report_error(metrics.as_ref(), WebServerError::Tls(error.to_string()));
-                            return;
-                        }
-                        Err(_) => {
-                            report_error(metrics.as_ref(), WebServerError::Tls("TLS handshake timed out".into()));
-                            return;
-                        }
-                    };
-                    if let Some(metrics) = &metrics { metrics.connection_accepted(); }
-                    let service_metrics = metrics.clone();
-                    let service = service_fn(move |request| {
-                        serve_request(
-                            request,
-                            remote_addr,
-                            router.clone(),
-                            body_limit,
-                            timeout,
-                            service_metrics.clone(),
-                            request_semaphore.clone(),
-                        )
-                    });
-                    let builder = Builder::new(TokioExecutor::new());
-                    let connection = builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), service);
-                    tokio::pin!(connection);
-                    tokio::select! {
-                        result = &mut connection => {
-                            if let Err(error) = result {
-                                report_error(metrics.as_ref(), WebServerError::Http(format!("TCP HTTP connection failed: {error}")));
-                            }
-                        }
-                        _ = wait_for_shutdown(connection_shutdown) => {
-                            connection.as_mut().graceful_shutdown();
-                            if let Err(error) = connection.await {
-                                tracing::debug!(%error, "TCP HTTP connection ended during shutdown");
-                            }
-                        }
-                    }
-                    if let Some(metrics) = &metrics { metrics.connection_closed(started.elapsed(), "normal"); }
-                });
+                tasks.spawn(serve_connection(
+                    stream,
+                    remote_addr,
+                    TlsAcceptor::from(tls.clone()),
+                    config.clone(),
+                    shutdown_rx.clone(),
+                    permit,
+                ));
             }
         }
     }
@@ -114,6 +77,83 @@ pub(crate) async fn run_driver(
     }
 }
 
+async fn serve_connection(
+    stream: TcpStream,
+    remote_addr: std::net::SocketAddr,
+    acceptor: TlsAcceptor,
+    config: Arc<TcpDriverConfig>,
+    shutdown: watch::Receiver<()>,
+    _permit: OwnedSemaphorePermit,
+) {
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(config.tls_handshake_timeout, acceptor.accept(stream)).await;
+    let tls = match result {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(error)) => {
+            report_error(
+                config.metrics.as_ref(),
+                WebServerError::Tls(error.to_string()),
+            );
+            return;
+        }
+        Err(_) => {
+            report_error(
+                config.metrics.as_ref(),
+                WebServerError::Tls("TLS handshake timed out".into()),
+            );
+            return;
+        }
+    };
+    if let Some(metrics) = &config.metrics {
+        metrics.connection_accepted();
+    }
+
+    let (upgrades, mut pending_upgrade) = mpsc::channel(1);
+    let service_config = config.clone();
+    let service = service_fn(move |request| {
+        serve_request(
+            request,
+            remote_addr,
+            service_config.clone(),
+            upgrades.clone(),
+        )
+    });
+    let mut builder = Builder::new(TokioExecutor::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .header_read_timeout(config.request_timeout);
+    let connection = builder.serve_connection_with_upgrades(TokioIo::new(tls), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        result = &mut connection => {
+            if let Err(error) = result {
+                report_error(
+                    config.metrics.as_ref(),
+                    WebServerError::Http(format!("TCP HTTP connection failed: {error}")),
+                );
+            }
+        }
+        _ = wait_for_shutdown(shutdown.clone()) => {
+            connection.as_mut().graceful_shutdown();
+            if let Err(error) = connection.await {
+                tracing::debug!(%error, "TCP HTTP connection ended during shutdown");
+            }
+        }
+    }
+
+    if let Some(websocket) = &config.websocket
+        && let Ok(upgrade) = pending_upgrade.try_recv()
+    {
+        websocket
+            .accept(upgrade, remote_addr, config.request_timeout, shutdown)
+            .await;
+    }
+    if let Some(metrics) = &config.metrics {
+        metrics.connection_closed(started.elapsed(), "normal");
+    }
+}
+
 async fn wait_for_shutdown(mut shutdown_rx: watch::Receiver<()>) {
     let _ = shutdown_rx.changed().await;
 }
@@ -121,13 +161,11 @@ async fn wait_for_shutdown(mut shutdown_rx: watch::Receiver<()>) {
 async fn serve_request(
     request: Request<Incoming>,
     remote_addr: std::net::SocketAddr,
-    router: Router,
-    max_body: usize,
-    timeout: Duration,
-    metrics: Option<Arc<dyn WebServerMetrics>>,
-    request_semaphore: Option<Arc<Semaphore>>,
+    config: Arc<TcpDriverConfig>,
+    upgrades: mpsc::Sender<WebSocketUpgrade>,
 ) -> Result<Response<BoxBody<Bytes, Infallible>>, Infallible> {
-    let request_permit = match request_semaphore
+    let request_permit = match config
+        .request_semaphore
         .as_ref()
         .map(|semaphore| semaphore.clone().try_acquire_owned())
         .transpose()
@@ -140,11 +178,21 @@ async fn serve_request(
         }
     };
     let path = request.uri().path().to_string();
-    let response = crate::http::run_request(&path, timeout, metrics.as_ref(), async move {
-        let _request_permit = request_permit;
-        let request = read_request(request, remote_addr, max_body).await?;
-        Ok(crate::http::dispatch_request(request, &router).await)
-    })
+    let response = crate::http::run_request(
+        &path,
+        config.request_timeout,
+        config.metrics.as_ref(),
+        async {
+            let _request_permit = request_permit;
+            if let Some(websocket) = &config.websocket
+                && websocket.matches(&request)
+            {
+                return websocket.upgrade(request, &upgrades);
+            }
+            let request = read_request(request, remote_addr, config.max_request_body).await?;
+            Ok(crate::http::dispatch_request(request, &config.router).await)
+        },
+    )
     .await;
     Ok(into_hyper_response(response))
 }
@@ -207,6 +255,7 @@ fn into_hyper_response(mut response: HttpResponse) -> Response<BoxBody<Bytes, In
     } else {
         let length: usize = response.body.iter().map(Bytes::len).sum();
         if let Some(headers) = builder.headers_mut()
+            && !response.status.is_informational()
             && !headers.contains_key(CONTENT_LENGTH)
         {
             headers.insert(CONTENT_LENGTH, length.into());

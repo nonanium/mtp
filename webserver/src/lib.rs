@@ -12,6 +12,7 @@ mod server;
 mod stream;
 mod tcp;
 mod transport;
+mod websocket;
 
 pub use error::WebServerError;
 pub use mtp_h3::{H3TransportConnection, H3TransportReceiver, H3TransportSender};
@@ -21,4 +22,7 @@ pub use router::{DynamicHttpHandler, HttpHandler, RouteParams, Router, RouterErr
 pub use server::{MTPWebServer, WebServerConfig, WebServerMetrics};
 #[allow(deprecated)]
 pub use stream::{Http3Request, Http3Response, HttpRequest, HttpResponse};
-pub use transport::{WebMTPConnection, WebMtpReceiver, WebMtpSender};
+pub use transport::{
+    WebMTPConnection, WebMtpReceiver, WebMtpRecvStream, WebMtpSendStream, WebMtpSender,
+    WebMtpTransport,
+};
