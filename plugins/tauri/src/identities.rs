@@ -1,4 +1,4 @@
-use mtp_client::{ClientConfig, MTPClient};
+use mtp_client::{ClientConfig, MTPClient, TransportProtocol, TransportSet};
 use mtp_crypto::{Keyring, PublicKeyBundle};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -14,6 +14,7 @@ pub struct InitializeOptions {
     #[serde(default)]
     pub fresh: bool,
     pub server_certificate_hashes: Option<Vec<Vec<u8>>>,
+    pub allowed_transports: Option<Vec<String>>,
     pub max_message_size: Option<u64>,
     pub auth_timeout_ms: Option<u64>,
     pub require_pq: Option<bool>,
@@ -90,6 +91,7 @@ impl Identities {
         if name.trim().is_empty() {
             return Err("connection name is empty".into());
         }
+        let transports = allowed_transports(&options)?;
         let mut entries = self.entries.lock().await;
         if let Some(identity) = entries.get(name) {
             let mut existing = identity.options.clone();
@@ -133,6 +135,11 @@ impl Identities {
             }
             existing.receive_limits = None;
             requested.receive_limits = None;
+            if allowed_transports(&existing)? != transports {
+                return Err("connection transport policy conflicts".into());
+            }
+            existing.allowed_transports = None;
+            requested.allowed_transports = None;
             // Native restoration imports keys before JS. An ordinary frontend
             // initialization must reuse those keys, not require their export.
             if requested.credentials.is_none() {
@@ -230,8 +237,9 @@ impl Identities {
         if options.fresh && matches!(mode, "auth" | "register") {
             return Err("temporary identities cannot authenticate or register permanently".into());
         }
-        let mut config =
-            ClientConfig::new(&options.url).with_client_id(identity.client_id.unwrap_or(0));
+        let mut config = ClientConfig::new(&options.url)
+            .with_client_id(identity.client_id.unwrap_or(0))
+            .with_allowed_transports(allowed_transports(options)?);
         if let Some(description) = &options.descriptor {
             config = config.with_description(description);
         }
@@ -354,6 +362,24 @@ impl Identities {
         }
         Ok(id)
     }
+}
+
+fn allowed_transports(options: &InitializeOptions) -> Result<TransportSet, String> {
+    let Some(protocols) = &options.allowed_transports else {
+        return Ok(TransportSet::ALL);
+    };
+    if protocols.is_empty() {
+        return Err("allowedTransports must include an MTP transport".into());
+    }
+    protocols
+        .iter()
+        .map(|name| match name.as_str() {
+            "webtransport" => Ok(TransportProtocol::WebTransport),
+            "websocket" => Ok(TransportProtocol::WebSocket),
+            "tls-tcp" => Ok(TransportProtocol::TlsTcp),
+            _ => Err(format!("unknown MTP transport {name}")),
+        })
+        .collect()
 }
 
 #[cfg(test)]

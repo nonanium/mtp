@@ -2,7 +2,7 @@
 
 The native host is a Rust library (`mtp-host`) that runs a QUIC server, accepts MTP client connections, negotiates protocol versions, and optionally performs a mutual-authentication handshake (login/register) using Ed25519 and ML-DSA-65 signatures.
 
-> **Note:** `MTPHost` serves native MTP clients over raw QUIC. For browser-facing HTTP/1.1, HTTP/2, HTTP/3, and WebTransport, use [`MTPWebServer`](NATIVE-HOST-WEB-SERVER.md). It accepts the same `HostConfig` but its UDP endpoint uses HTTP/3 rather than the native MTP QUIC ALPN.
+`MTPHost` serves MTP over WebTransport, secure WebSocket, and TLS/TCP. Use [`MTPWebServer`](NATIVE-HOST-WEB-SERVER.md) when the same HTTPS endpoint also serves application routes.
 
 ## Cargo Dependency
 
@@ -26,6 +26,7 @@ let config = HostConfig::new(ip, port, certificate, private_key)
 | `port`                 | `u16`                                   | Listen port                                    |
 | `tls_fullchain`        | `Vec<u8>`                               | PEM-encoded TLS certificate chain              |
 | `tls_key`              | `Vec<u8>`                               | PEM-encoded TLS private key                    |
+| `allowed_transports`   | `TransportSet`                          | Enabled MTP transports. The default is `ALL`. |
 | `send_pongs`           | `bool`                                  | Sends a Pong for each received Ping (default `true`) |
 | `authentication_policy` | `AuthenticationPolicy` (crypto)       | `ForceAuthentication`, `AllowAuthentication`, or `Unauthenticated` |
 | `host_keyring`         | `Keyring` (crypto)                      | Host's signing and KEM keys                    |
@@ -42,6 +43,8 @@ Authentication policy details are in [Security](SECURITY.md).
 
 `HostConfig::new` always uses the certificate and key supplied by the caller.
 Certificate trust and development settings are in [Security](SECURITY.md).
+
+The standalone host binds UDP for WebTransport and TCP for WebSocket and TLS/TCP. Both listeners use the configured port and certificate. Set `with_allowed_transports(TransportSet::WEB_TRANSPORT)` for a UDP-only host, or choose a TCP-only transport to run without a UDP listener.
 
 ### Ping-Pong
 

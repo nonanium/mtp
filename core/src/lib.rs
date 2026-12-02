@@ -27,6 +27,8 @@ pub use mtp_common::{PingId, PipeId, RequestId};
 mod adapter;
 mod connection;
 mod framing;
+#[cfg(feature = "multiplexed")]
+mod multiplexed;
 mod policy;
 
 pub use adapter::{TransportConnection, TransportRecvStream, TransportSendStream};
@@ -41,6 +43,11 @@ pub use pipe::{PipeReader, PipeWriter};
 pub use framing::{
     DecodeRejectionClass, RetryDisposition, classify_decode_error, classify_retry,
     decode_frame_length, encode_frame,
+};
+#[cfg(feature = "multiplexed")]
+pub use multiplexed::{
+    MAX_WEBSOCKET_PAYLOAD, MultiplexedCloseHandle, MultiplexedConnection, MultiplexedRecvStream,
+    MultiplexedRole, MultiplexedSendStream, WEBSOCKET_SUBPROTOCOL,
 };
 pub use policy::{Policy, RuntimePolicy, SendMode};
 

@@ -47,6 +47,7 @@ impl MTPHost {
                 config.tls_key.clone(),
                 config.policy,
             )
+            .with_allowed_transports(config.allowed_transports)
             .with_max_transport_handshakes(config.max_transport_handshakes)
             .with_max_pending_connections(config.max_pending_connections),
         )

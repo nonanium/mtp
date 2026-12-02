@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use wasm_bindgen::prelude::*;
@@ -136,30 +136,15 @@ pub(super) async fn wait_for_timeout(timeout_ms: u32) -> Result<(), JsValue> {
 }
 
 pub(super) fn set_shared_state(
-    state: &Rc<Cell<ConnectionState>>,
-    pending_state_callbacks: &Rc<RefCell<VecDeque<ConnectionState>>>,
-    state_callback: &JsValue,
+    state: &Cell<ConnectionState>,
+    state_callback: &js_sys::Function,
     new_state: ConnectionState,
 ) {
     state.set(new_state);
-    pending_state_callbacks.borrow_mut().push_back(new_state);
-
-    let global = js_sys::global();
-    let qmt = js_sys::Reflect::get(&global, &JsValue::from_str("queueMicrotask"))
-        .and_then(|f| f.dyn_into::<js_sys::Function>());
-    let scheduled = qmt
-        .and_then(|qmt| qmt.call1(&global, state_callback))
-        .is_ok();
-    if !scheduled
-        && js_sys::Reflect::get(&global, &JsValue::from_str("setTimeout"))
-            .and_then(|f| f.dyn_into::<js_sys::Function>())
-            .and_then(|set_timeout| {
-                set_timeout.call2(&global, state_callback, &JsValue::from_f64(0.0))
-            })
-            .is_err()
-    {
-        pending_state_callbacks.borrow_mut().pop_back();
-    }
+    let callback = state_callback.clone();
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = callback.call1(&JsValue::NULL, &JsValue::from(new_state as u8));
+    });
 }
 
 #[cfg(test)]

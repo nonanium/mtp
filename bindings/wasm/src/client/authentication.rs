@@ -9,7 +9,7 @@ use crate::auth;
 use crate::client::{ConnectionState, WasmClient};
 use crate::config::ConnectionConfig;
 use crate::error::js_error;
-use crate::transport::WasmTransport;
+use crate::transport::{BootstrapError, WasmTransport};
 
 fn server_rejection_message(outcome: &CommunicationValue) -> Option<&str> {
     (outcome.get_data(DataType::Connected) == Some(&DataValue::BoolFalse)).then(|| {
@@ -34,19 +34,11 @@ fn version_offer(versions: &[Version]) -> DataValue {
     )
 }
 
-async fn select_codec(
-    transport: &WasmTransport,
+fn select_codec(
+    selection: CommunicationValue,
     bootstrap: &TypeMap,
     offered: &[Version],
 ) -> Result<(Version, VersionedCodec), JsValue> {
-    let bytes = transport.read_one_frame().await?;
-    let selection = CommunicationValue::try_from_bytes_with_type_map_and_limits(
-        &bytes,
-        bootstrap,
-        transport.decode_limits(),
-    )
-    .map_err(|error| js_error(format!("parse version selection: {error}")))?;
-
     if Some(selection.get_type()) == CommunicationType::ErrorBadVersion.try_to_id(bootstrap) {
         if selection.get_data(DataType::Error)
             == Some(&DataValue::Str("dictionary_mismatch".into()))
@@ -82,8 +74,145 @@ async fn select_codec(
         .ok_or_else(|| js_error("host returned an unsupported negotiated protocol version"))?;
     mtp_codec::dictionary::verify_selection(&selection, codec.type_map())
         .map_err(|error| js_error(error.to_string()))?;
+    Ok((version, codec))
+}
+
+async fn send_opening(
+    transport: &WasmTransport,
+    opening: &CommunicationValue,
+    bootstrap: &TypeMap,
+    offered: &[Version],
+) -> Result<(Version, VersionedCodec), BootstrapError> {
+    transport.set_type_map(bootstrap);
+    transport.sender.send(opening).await?;
+    let selection = transport.receiver.receive().await?;
+    let (version, codec) = select_codec(selection, bootstrap, offered)?;
     transport.set_type_map(codec.type_map());
     Ok((version, codec))
+}
+
+fn read_guest_acceptance(
+    outcome: CommunicationValue,
+    negotiated_version: &Version,
+    codec: &VersionedCodec,
+) -> Result<u64, JsValue> {
+    let tm = codec.type_map();
+    if Some(outcome.get_type()) == CommunicationType::ErrorBadVersion.try_to_id(tm) {
+        return Err(js_error(
+            outcome
+                .get_str(DataType::ErrorMessage)
+                .unwrap_or("host does not support this protocol version"),
+        ));
+    }
+    if let Some(message) = server_rejection_message(&outcome) {
+        return Err(js_error(message));
+    }
+    mtp_codec::dictionary::verify_selection(&outcome, tm)
+        .map_err(|error| js_error(error.to_string()))?;
+    let version = outcome
+        .get_str(DataType::Version)
+        .and_then(Version::parse)
+        .ok_or_else(|| js_error("host omitted a valid negotiated protocol version"))?;
+    if &version != negotiated_version {
+        return Err(js_error("host changed the negotiated protocol version"));
+    }
+    let expected = CommunicationType::IdentificationResponse
+        .try_to_id(tm)
+        .ok_or_else(|| js_error("IdentificationResponse is absent from the type map"))?;
+    if outcome.get_type() != expected
+        || outcome.get_data(DataType::Connected) != Some(&DataValue::BoolTrue)
+    {
+        return Err(js_error(
+            outcome
+                .get_str(DataType::ErrorMessage)
+                .unwrap_or("host rejected the connection"),
+        ));
+    }
+    match outcome.get_data(DataType::Id) {
+        Some(DataValue::UnsignedNumber(id)) => {
+            u64::try_from(*id).map_err(|_| js_error("assigned ID is out of range"))
+        }
+        _ => Err(js_error("host omitted the assigned client ID")),
+    }
+}
+
+impl WasmClient {
+    async fn discover_opening<T>(
+        &self,
+        config: &ConnectionConfig,
+        generation: u32,
+        mut bootstrap: impl AsyncFnMut(&WasmTransport) -> Result<T, BootstrapError>,
+    ) -> Result<(WasmTransport, T), JsValue> {
+        let current = || self.connection_generation.get() == generation;
+        let result = WasmTransport::connect_with_bootstrap(
+            config,
+            self.receive_decode_limits(),
+            current,
+            async |transport| {
+                if !self.install_attempt_transport(transport, generation) {
+                    return Err(js_error("connection attempt superseded").into());
+                }
+                bootstrap(transport).await
+            },
+        )
+        .await;
+        if result.is_err() && current() {
+            self.attempt_transport.borrow_mut().take();
+            self.set_state(ConnectionState::Disconnected);
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_authenticated(
+        &self,
+        config: &ConnectionConfig,
+        generation: u32,
+        host_pk: &mtp_crypto::PublicKeyBundle,
+        client_id: Option<u64>,
+        public_key_bytes: Vec<u8>,
+        client_has_pq_key: bool,
+    ) -> Result<(WasmTransport, (Version, VersionedCodec, u128)), JsValue> {
+        let bootstrap = bootstrap_type_map();
+        let offered = supported_versions();
+        let (kind, context) = if client_id.is_some() {
+            (CommunicationType::Identification, "auth_connect challenge")
+        } else {
+            (CommunicationType::Register, "auth_register challenge")
+        };
+        let dictionary = mtp_codec::dictionary::offer(&offered)
+            .map_err(|error| js_error(error.to_string()))
+            .inspect_err(|_| {
+                self.set_state_if_current(generation, ConnectionState::Disconnected)
+            })?;
+        let mut hello = CommunicationValue::new_with_type_map(kind, &bootstrap)
+            .add_typed_default(DataType::Version, version_offer(&offered))
+            .add_typed_default(DataType::DictionaryFingerprint, dictionary)
+            .add_typed_default(DataType::PublicKeys, DataValue::Bytes(public_key_bytes));
+        if let Some(id) = client_id {
+            hello = hello.add_typed_default(DataType::Id, DataValue::UnsignedNumber(id.into()));
+        }
+        if let Some(description) = &config.description {
+            hello =
+                hello.add_typed_default(DataType::Description, DataValue::Str(description.clone()));
+        }
+
+        self.discover_opening(config, generation, async |transport| {
+            let (version, codec) = send_opening(transport, &hello, &bootstrap, &offered).await?;
+            let challenge = transport.receiver.receive().await?;
+            let server_challenge = verify_challenge(
+                &challenge,
+                codec.type_map(),
+                host_pk,
+                client_id.unwrap_or(0),
+                context,
+                config.require_pq,
+                client_has_pq_key,
+            )?;
+            Ok((version, codec, server_challenge))
+        })
+        .await
+    }
 }
 
 #[wasm_bindgen]
@@ -96,133 +225,37 @@ impl WasmClient {
     #[wasm_bindgen(js_name = connectOwned)]
     pub async fn connect_owned(&self, config: ConnectionConfig) -> Result<(), JsValue> {
         let generation = self.begin_connection();
-        let transport = match WasmTransport::connect_with_limits(
-            &config.url,
-            config.server_certificate_hashes.clone(),
-            config.max_message_size,
-            self.receive_decode_limits(),
-        )
-        .await
-        {
-            Ok(transport) => transport,
-            Err(error) => {
-                self.set_state_if_current(generation, ConnectionState::Disconnected);
-                return Err(error);
-            }
-        };
-        if !self.install_attempt_transport(&transport, generation) {
+        let bootstrap = bootstrap_type_map();
+        let offered = supported_versions();
+        let dictionary = mtp_codec::dictionary::offer(&offered)
+            .map_err(|error| js_error(error.to_string()))
+            .inspect_err(|_| {
+                self.set_state_if_current(generation, ConnectionState::Disconnected)
+            })?;
+        let mut ident =
+            CommunicationValue::new_with_type_map(CommunicationType::Identification, &bootstrap)
+                .add_typed_default(DataType::Version, version_offer(&offered))
+                .add_typed_default(DataType::DictionaryFingerprint, dictionary)
+                .add_typed_default(
+                    DataType::Id,
+                    DataValue::UnsignedNumber(config.client_id.into()),
+                );
+        if let Some(description) = &config.description {
+            ident =
+                ident.add_typed_default(DataType::Description, DataValue::Str(description.clone()));
+        }
+        let (transport, assigned_id) = self
+            .discover_opening(&config, generation, async |transport| {
+                let (version, codec) =
+                    send_opening(transport, &ident, &bootstrap, &offered).await?;
+                let outcome = transport.receiver.receive().await?;
+                Ok(read_guest_acceptance(outcome, &version, &codec)?)
+            })
+            .await?;
+        if !self.start_receive_loop(transport, generation, assigned_id) {
             return Err(js_error("connection attempt superseded"));
         }
-
-        let result = async {
-            let bootstrap = bootstrap_type_map();
-            let offered = supported_versions();
-            transport.set_type_map(&bootstrap);
-            let mut ident = CommunicationValue::new_with_type_map(
-                CommunicationType::Identification,
-                &bootstrap,
-            )
-            .add_typed_default(DataType::Version, version_offer(&offered))
-            .add_typed_default(DataType::DictionaryFingerprint, mtp_codec::dictionary::offer(&offered).map_err(|error| js_error(error.to_string()))?)
-            .add_typed_default(
-                DataType::Id,
-                DataValue::UnsignedNumber(config.client_id as u128),
-            );
-            if let Some(desc) = &config.description {
-                ident =
-                    ident.add_typed_default(DataType::Description, DataValue::Str(desc.clone()));
-            }
-            let ident_bytes = ident
-                .to_bytes()
-                .map_err(|e| js_error(format!("encode failed: {}", e)))?;
-            transport.send_frame(&ident_bytes).await?;
-
-            let (negotiated_version, codec) =
-                select_codec(&transport, &bootstrap, &offered).await?;
-            let outcome_bytes = transport.read_one_frame().await?;
-            let outcome = CommunicationValue::try_from_bytes_with_type_map_and_limits(
-                &outcome_bytes,
-                codec.type_map(),
-                transport.decode_limits(),
-            )
-            .map_err(|e| js_error(format!("parse handshake outcome: {e}")))?;
-            mtp_codec::dictionary::verify_selection(&outcome, codec.type_map()).map_err(|error| js_error(error.to_string()))?;
-            if Some(outcome.get_type())
-                == CommunicationType::ErrorBadVersion.try_to_id(codec.type_map())
-            {
-                self.set_state_if_current(generation, ConnectionState::Disconnected);
-                return Err(js_error(
-                    outcome
-                        .get_str(DataType::ErrorMessage)
-                        .unwrap_or("host does not support this protocol version"),
-                ));
-            }
-
-            // Generic host rejections are IdentificationResponse frames with
-            // Connected=false. They intentionally do not carry a negotiated
-            // Version because negotiation never completed. Check this before
-            // reading Version, otherwise a useful server error such as an
-            // authentication timeout is reported as the misleading
-            // "host omitted a valid negotiated protocol version".
-            if let Some(message) = server_rejection_message(&outcome) {
-                self.set_state_if_current(generation, ConnectionState::Disconnected);
-                return Err(js_error(message));
-            }
-
-            let missing_version = || {
-                js_error(format!(
-                    "host omitted a valid negotiated protocol version (response_type={:?}, connected={:?}, frame_len={})",
-                    outcome.get_type(),
-                    outcome.get_data(DataType::Connected),
-                    outcome_bytes.len(),
-                ))
-            };
-
-            let returned_version = match outcome.get_data(DataType::Version) {
-                Some(DataValue::Str(version)) => mtp_codec::Version::parse(version)
-                    .ok_or_else(missing_version)?,
-                _ => return Err(missing_version()),
-            };
-            if returned_version != negotiated_version {
-                return Err(js_error(
-                    "host changed the negotiated protocol version",
-                ));
-            }
-            let tm = codec.type_map();
-            let expected = CommunicationType::IdentificationResponse
-                .try_to_id(tm)
-                .ok_or_else(|| js_error("IdentificationResponse is absent from the type map"))?;
-            if outcome.get_type() != expected
-                || outcome.get_data(DataType::Connected) != Some(&DataValue::BoolTrue)
-            {
-                self.set_state_if_current(generation, ConnectionState::Disconnected);
-                return Err(js_error(
-                    outcome
-                        .get_str(DataType::ErrorMessage)
-                        .unwrap_or("host rejected the connection"),
-                ));
-            }
-            let assigned_id = match outcome.get_data(DataType::Id) {
-                Some(DataValue::UnsignedNumber(id)) => {
-                    u64::try_from(*id).map_err(|_| js_error("assigned ID is out of range"))?
-                }
-                _ => {
-                    self.set_state_if_current(generation, ConnectionState::Disconnected);
-                    return Err(js_error("host omitted the assigned client ID"));
-                }
-            };
-
-            if !self.start_receive_loop(transport.clone(), generation, assigned_id) {
-                return Err(js_error("connection attempt superseded"));
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(error) = &result {
-            self.abort_attempt(&transport, generation);
-            let _ = error;
-        }
-        result
+        Ok(())
     }
 
     #[wasm_bindgen]
@@ -272,76 +305,28 @@ impl WasmClient {
             }
         };
 
-        let bootstrap = bootstrap_type_map();
-        let offered = supported_versions();
         let public_key_bytes = keyring
             .public_key_bundle()
             .try_as_bytes()
-            .map_err(|error| js_error(format!("public key serialization failed: {error}")))?;
+            .map_err(|error| js_error(format!("public key serialization failed: {error}")))
+            .inspect_err(|_| {
+                self.set_state_if_current(generation, ConnectionState::Disconnected)
+            })?;
 
-        let transport = match WasmTransport::connect_with_limits(
-            &config.url,
-            config.server_certificate_hashes.clone(),
-            config.max_message_size,
-            self.receive_decode_limits(),
-        )
-        .await
-        {
-            Ok(transport) => transport,
-            Err(error) => {
-                self.set_state_if_current(generation, ConnectionState::Disconnected);
-                return Err(error);
-            }
-        };
-        transport.set_type_map(&bootstrap);
-        if !self.install_attempt_transport(&transport, generation) {
-            return Err(js_error("connection attempt superseded"));
-        }
+        let (transport, (negotiated_version, handshake_codec, server_challenge)) = self
+            .open_authenticated(
+                &config,
+                generation,
+                &host_pk,
+                Some(client_id),
+                public_key_bytes,
+                !keyring.sig_pq_secret_key.as_bytes().is_empty(),
+            )
+            .await?;
+        let tm = handshake_codec.type_map().clone();
+        let version_str = negotiated_version.to_string();
 
         let result = async {
-            let mut hello = CommunicationValue::new_with_type_map(
-                CommunicationType::Identification,
-                &bootstrap,
-            )
-            .add_typed_default(DataType::Version, version_offer(&offered))
-            .add_typed_default(
-                DataType::DictionaryFingerprint,
-                mtp_codec::dictionary::offer(&offered)
-                    .map_err(|error| js_error(error.to_string()))?,
-            )
-            .add_typed_default(DataType::Id, DataValue::UnsignedNumber(client_id as u128))
-            // Mark this as an authentication-capable opening so a
-            // non-crypto host can reject it explicitly.
-            .add_typed_default(
-                DataType::PublicKeys,
-                DataValue::Bytes(public_key_bytes.clone()),
-            );
-            if let Some(desc) = &config.description {
-                hello =
-                    hello.add_typed_default(DataType::Description, DataValue::Str(desc.clone()));
-            }
-            let hello_bytes = hello
-                .to_bytes()
-                .map_err(|e| js_error(format!("encode failed: {}", e)))?;
-            transport.send_frame(&hello_bytes).await?;
-
-            let (negotiated_version, handshake_codec) =
-                select_codec(&transport, &bootstrap, &offered).await?;
-            let tm = handshake_codec.type_map().clone();
-            let version_str = negotiated_version.to_string();
-            let server_challenge = self
-                .read_verified_challenge(
-                    &transport,
-                    &tm,
-                    &host_pk,
-                    client_id,
-                    "auth_connect challenge",
-                    config.require_pq,
-                    !keyring.sig_pq_secret_key.as_bytes().is_empty(),
-                    generation,
-                )
-                .await?;
-
             let client_nonce = auth::random_nonce()?;
 
             let proof_payload = mtp_crypto::auth::login_proof_payload(
@@ -362,6 +347,9 @@ impl WasmClient {
                 transport.decode_limits(),
             )
             .map_err(|e| js_error(format!("parse response: {}", e)))?;
+            if let Some(message) = server_rejection_message(&resp_comm) {
+                return Err(js_error(message));
+            }
             let returned_version = match resp_comm.get_data(DataType::Version) {
                 Some(DataValue::Str(version)) => mtp_codec::Version::parse(version)
                     .ok_or_else(|| js_error("host returned an invalid negotiated version"))?,
@@ -480,68 +468,28 @@ impl WasmClient {
             }
         };
 
-        let bootstrap = bootstrap_type_map();
-        let offered = supported_versions();
         let pk_bytes = keyring
             .public_key_bundle()
             .try_as_bytes()
-            .map_err(|error| js_error(format!("public key serialization failed: {error}")))?;
+            .map_err(|error| js_error(format!("public key serialization failed: {error}")))
+            .inspect_err(|_| {
+                self.set_state_if_current(generation, ConnectionState::Disconnected)
+            })?;
 
-        let transport = match WasmTransport::connect_with_limits(
-            &config.url,
-            config.server_certificate_hashes.clone(),
-            config.max_message_size,
-            self.receive_decode_limits(),
-        )
-        .await
-        {
-            Ok(transport) => transport,
-            Err(error) => {
-                self.set_state_if_current(generation, ConnectionState::Disconnected);
-                return Err(error);
-            }
-        };
-        transport.set_type_map(&bootstrap);
-        if !self.install_attempt_transport(&transport, generation) {
-            return Err(js_error("connection attempt superseded"));
-        }
+        let (transport, (negotiated_version, handshake_codec, server_challenge)) = self
+            .open_authenticated(
+                &config,
+                generation,
+                &host_pk,
+                None,
+                pk_bytes.clone(),
+                !keyring.sig_pq_secret_key.as_bytes().is_empty(),
+            )
+            .await?;
+        let tm = handshake_codec.type_map().clone();
+        let version_str = negotiated_version.to_string();
 
         let result = async {
-            let mut hello =
-                CommunicationValue::new_with_type_map(CommunicationType::Register, &bootstrap)
-                    .add_typed_default(DataType::Version, version_offer(&offered))
-                    .add_typed_default(
-                        DataType::DictionaryFingerprint,
-                        mtp_codec::dictionary::offer(&offered)
-                            .map_err(|error| js_error(error.to_string()))?,
-                    )
-                    .add_typed_default(DataType::PublicKeys, DataValue::Bytes(pk_bytes.clone()));
-            if let Some(desc) = &config.description {
-                hello =
-                    hello.add_typed_default(DataType::Description, DataValue::Str(desc.clone()));
-            }
-            let hello_bytes = hello
-                .to_bytes()
-                .map_err(|e| js_error(format!("encode failed: {}", e)))?;
-            transport.send_frame(&hello_bytes).await?;
-
-            let (negotiated_version, handshake_codec) =
-                select_codec(&transport, &bootstrap, &offered).await?;
-            let tm = handshake_codec.type_map().clone();
-            let version_str = negotiated_version.to_string();
-            let server_challenge = self
-                .read_verified_challenge(
-                    &transport,
-                    &tm,
-                    &host_pk,
-                    0,
-                    "auth_register challenge",
-                    config.require_pq,
-                    !keyring.sig_pq_secret_key.as_bytes().is_empty(),
-                    generation,
-                )
-                .await?;
-
             let client_nonce = auth::random_nonce()?;
 
             let proof_payload = mtp_crypto::auth::register_proof_payload(
@@ -562,6 +510,9 @@ impl WasmClient {
                 transport.decode_limits(),
             )
             .map_err(|e| js_error(format!("parse response: {}", e)))?;
+            if let Some(message) = server_rejection_message(&resp_comm) {
+                return Err(js_error(message));
+            }
             let returned_version = match resp_comm.get_data(DataType::Version) {
                 Some(DataValue::Str(version)) => mtp_codec::Version::parse(version)
                     .ok_or_else(|| js_error("host returned an invalid negotiated version"))?,
@@ -635,71 +586,53 @@ impl WasmClient {
         }
         result
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    async fn read_verified_challenge(
-        &self,
-        transport: &WasmTransport,
-        tm: &mtp_codec::TypeMap,
-        host_pk: &mtp_crypto::PublicKeyBundle,
-        bound_id: u64,
-        context: &str,
-        require_pq: bool,
-        client_has_pq_key: bool,
-        generation: u32,
-    ) -> Result<u128, JsValue> {
-        let challenge_bytes = transport.read_one_frame().await?;
-        let challenge = CommunicationValue::try_from_bytes_with_type_map_and_limits(
-            &challenge_bytes,
-            tm,
-            transport.decode_limits(),
-        )
-        .map_err(|e| js_error(format!("parse challenge: {}", e)))?;
-        let expected = CommunicationType::Challenge
-            .try_to_id(tm)
-            .ok_or_else(|| js_error("Challenge is absent from the type map"))?;
-        if challenge.get_type() != expected {
-            self.set_state_if_current(generation, ConnectionState::Disconnected);
-            return Err(auth::unexpected_response_type_error(
-                context,
-                expected,
-                challenge.get_type(),
-                &challenge_bytes,
-                &challenge,
-            ));
-        }
-
-        let server_challenge = match challenge.get_data(DataType::ServerNonce) {
-            Some(DataValue::UnsignedNumber(n)) => *n,
-            _ => {
-                self.set_state_if_current(generation, ConnectionState::Disconnected);
-                return Err(js_error("missing server challenge"));
-            }
-        };
-
-        if challenge.get_data(DataType::RequirePq) == Some(&DataValue::BoolTrue)
-            && !client_has_pq_key
-        {
-            self.set_state_if_current(generation, ConnectionState::Disconnected);
-            return Err(js_error(
-                "host requires post-quantum authentication but the client PQ key is absent",
-            ));
-        }
-
-        if let Err(e) = auth::verify_host_challenge(
-            &challenge,
-            tm,
-            host_pk,
-            bound_id,
-            server_challenge,
-            require_pq,
-        ) {
-            self.set_state_if_current(generation, ConnectionState::Disconnected);
-            return Err(e);
-        }
-
-        Ok(server_challenge)
+fn verify_challenge(
+    challenge: &CommunicationValue,
+    tm: &TypeMap,
+    host_pk: &mtp_crypto::PublicKeyBundle,
+    bound_id: u64,
+    context: &str,
+    require_pq: bool,
+    client_has_pq_key: bool,
+) -> Result<u128, JsValue> {
+    if let Some(message) = server_rejection_message(challenge) {
+        return Err(js_error(message));
     }
+    let expected = CommunicationType::Challenge
+        .try_to_id(tm)
+        .ok_or_else(|| js_error("Challenge is absent from the type map"))?;
+    if challenge.get_type() != expected {
+        let bytes = challenge
+            .to_bytes()
+            .map_err(|error| js_error(error.to_string()))?;
+        return Err(auth::unexpected_response_type_error(
+            context,
+            expected,
+            challenge.get_type(),
+            &bytes,
+            challenge,
+        ));
+    }
+    let server_challenge = match challenge.get_data(DataType::ServerNonce) {
+        Some(DataValue::UnsignedNumber(n)) => *n,
+        _ => return Err(js_error("missing server challenge")),
+    };
+    if challenge.get_data(DataType::RequirePq) == Some(&DataValue::BoolTrue) && !client_has_pq_key {
+        return Err(js_error(
+            "host requires post-quantum authentication but the client PQ key is absent",
+        ));
+    }
+    auth::verify_host_challenge(
+        challenge,
+        tm,
+        host_pk,
+        bound_id,
+        server_challenge,
+        require_pq,
+    )?;
+    Ok(server_challenge)
 }
 
 #[cfg(test)]

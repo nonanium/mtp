@@ -19,7 +19,7 @@ pub struct MTPConnection {
     pub sender: mtp_native::Sender,
     pub receiver: mtp_native::Receiver,
     pub description: Option<String>,
-    /// The peer address observed by the underlying QUIC connection.
+    /// The peer address observed by the transport.
     pub remote_addr: Option<SocketAddr>,
     pub(crate) ping: Option<PingSession>,
     pub(crate) app_rx: Mutex<mpsc::Receiver<Result<CommunicationValue, CommunicationError>>>,

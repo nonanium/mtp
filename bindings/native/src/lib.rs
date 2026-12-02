@@ -3,6 +3,9 @@ pub mod client;
 pub mod connection;
 pub mod connection_handle;
 pub mod pinning;
+mod tcp;
+mod transport;
+mod websocket;
 
 #[cfg(feature = "pipes")]
 pub mod pipe;
@@ -26,6 +29,9 @@ pub use adapter::{NativeConnection, NativeRecvStream, NativeSendStream};
 pub use client::{ClientConfig, connect, connect_with_config};
 pub use connection_handle::ConnectionHandle;
 pub use mtp_core::{TransportConnection, TransportRecvStream, TransportSendStream};
+pub use transport::{TransportProtocol, TransportSet};
+#[cfg(feature = "host")]
+pub use websocket::accept_upgraded_websocket;
 
 #[cfg(feature = "host")]
 pub mod host;

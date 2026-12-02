@@ -1,10 +1,15 @@
 //! Browser API adaptation. Framing, stream dispatch and pipe negotiation live in core.
-use crate::error::{from_communication_error, js_error};
+use crate::{
+    config::ConnectionConfig,
+    error::{from_communication_error, js_error},
+    websocket::BrowserWebSocket,
+};
 use futures_util::{FutureExt, future::LocalBoxFuture};
 use mtp_codec::{CommunicationValue, DecodeLimits, EncodeLimits, TypeMap};
 use mtp_common::{CommunicationError, TransportPhase};
 use mtp_core::{
-    GenericReceiver, GenericSender, Policy, SendMode, TransportConnection, TransportRecvStream,
+    GenericReceiver, GenericSender, MultiplexedConnection, MultiplexedRecvStream, MultiplexedRole,
+    MultiplexedSendStream, Policy, SendMode, TransportConnection, TransportRecvStream,
     TransportSendStream,
 };
 use std::{
@@ -13,6 +18,7 @@ use std::{
     rc::Rc,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
@@ -132,7 +138,7 @@ fn stream_handle(stream: &JsValue, property: &str, method: &str) -> Result<JsVal
 }
 
 #[derive(Clone)]
-pub(crate) struct BrowserConnection {
+pub(crate) struct WebTransportConnection {
     inner: JsValue,
     incoming: Rc<RefCell<Option<JsValue>>>,
     closed: Rc<RefCell<Option<CommunicationError>>>,
@@ -344,7 +350,7 @@ impl TransportRecvStream for BrowserRecvStream {
     }
 }
 #[async_trait::async_trait(?Send)]
-impl TransportConnection for BrowserConnection {
+impl TransportConnection for WebTransportConnection {
     type SendStream = BrowserSendStream;
     type RecvStream = BrowserRecvStream;
     async fn open_uni(&self) -> Result<BrowserSendStream, CommunicationError> {
@@ -416,6 +422,156 @@ impl TransportConnection for BrowserConnection {
     }
 }
 
+#[derive(Clone)]
+pub(crate) enum BrowserConnection {
+    WebTransport(WebTransportConnection),
+    WebSocket(MultiplexedConnection),
+}
+
+pub(crate) enum ConnectionSendStream {
+    WebTransport(BrowserSendStream),
+    WebSocket(MultiplexedSendStream),
+}
+
+pub(crate) enum ConnectionRecvStream {
+    WebTransport(BrowserRecvStream),
+    WebSocket(MultiplexedRecvStream),
+}
+
+#[async_trait::async_trait(?Send)]
+impl TransportConnection for BrowserConnection {
+    type SendStream = ConnectionSendStream;
+    type RecvStream = ConnectionRecvStream;
+
+    async fn open_uni(&self) -> Result<Self::SendStream, CommunicationError> {
+        match self {
+            Self::WebTransport(connection) => connection
+                .open_uni()
+                .await
+                .map(ConnectionSendStream::WebTransport),
+            Self::WebSocket(connection) => connection
+                .open_uni()
+                .await
+                .map(ConnectionSendStream::WebSocket),
+        }
+    }
+
+    async fn accept_uni(&self) -> Result<Self::RecvStream, CommunicationError> {
+        match self {
+            Self::WebTransport(connection) => connection
+                .accept_uni()
+                .await
+                .map(ConnectionRecvStream::WebTransport),
+            Self::WebSocket(connection) => connection
+                .accept_uni()
+                .await
+                .map(ConnectionRecvStream::WebSocket),
+        }
+    }
+
+    fn close_reason(&self) -> Option<CommunicationError> {
+        match self {
+            Self::WebTransport(connection) => connection.close_reason(),
+            Self::WebSocket(connection) => connection.close_reason(),
+        }
+    }
+
+    fn close(&self, code: u32, reason: &[u8]) {
+        match self {
+            Self::WebTransport(connection) => connection.close(code, reason),
+            Self::WebSocket(connection) => connection.close(code, reason),
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for ConnectionSendStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::WebTransport(stream) => Pin::new(stream).poll_write(cx, bytes),
+            Self::WebSocket(stream) => Pin::new(stream).poll_write(cx, bytes),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::WebTransport(stream) => Pin::new(stream).poll_flush(cx),
+            Self::WebSocket(stream) => Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::WebTransport(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::WebSocket(stream) => Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for ConnectionRecvStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::WebTransport(stream) => Pin::new(stream).poll_read(cx, buffer),
+            Self::WebSocket(stream) => Pin::new(stream).poll_read(cx, buffer),
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl TransportSendStream for ConnectionSendStream {
+    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), CommunicationError> {
+        match self {
+            Self::WebTransport(stream) => stream.write_all(bytes).await,
+            Self::WebSocket(stream) => stream.write_all(bytes).await,
+        }
+    }
+
+    async fn finish(&mut self) -> Result<(), CommunicationError> {
+        match self {
+            Self::WebTransport(stream) => stream.finish().await,
+            Self::WebSocket(stream) => stream.finish().await,
+        }
+    }
+
+    fn reset(&mut self, code: u32) -> Result<(), CommunicationError> {
+        match self {
+            Self::WebTransport(stream) => stream.reset(code),
+            Self::WebSocket(stream) => stream.reset(code),
+        }
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+impl TransportRecvStream for ConnectionRecvStream {
+    async fn read_exact(&mut self, bytes: &mut [u8]) -> Result<(), CommunicationError> {
+        match self {
+            Self::WebTransport(stream) => stream.read_exact(bytes).await,
+            Self::WebSocket(stream) => stream.read_exact(bytes).await,
+        }
+    }
+
+    async fn read_chunk(&mut self, max: usize) -> Result<Option<Vec<u8>>, CommunicationError> {
+        match self {
+            Self::WebTransport(stream) => stream.read_chunk(max).await,
+            Self::WebSocket(stream) => stream.read_chunk(max).await,
+        }
+    }
+
+    fn stop(self, code: u32) -> Result<(), CommunicationError> {
+        match self {
+            Self::WebTransport(stream) => stream.stop(code),
+            Self::WebSocket(stream) => stream.stop(code),
+        }
+    }
+}
+
 impl BrowserSendStream {
     pub(crate) fn from_pipe(writer: JsValue) -> Self {
         Self {
@@ -437,9 +593,36 @@ impl BrowserRecvStream {
     }
 }
 
+pub(crate) enum BootstrapError {
+    Transport(CommunicationError),
+    Protocol(JsValue),
+}
+
+impl From<CommunicationError> for BootstrapError {
+    fn from(error: CommunicationError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<JsValue> for BootstrapError {
+    fn from(error: JsValue) -> Self {
+        Self::Protocol(error)
+    }
+}
+
+impl From<BootstrapError> for JsValue {
+    fn from(error: BootstrapError) -> Self {
+        match error {
+            BootstrapError::Transport(error) => from_communication_error(error),
+            BootstrapError::Protocol(error) => error,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct WasmTransport {
     connection: BrowserConnection,
+    inner: JsValue,
     pub(crate) sender: GenericSender<BrowserConnection>,
     pub(crate) receiver: GenericReceiver<BrowserConnection>,
     type_map: Rc<RefCell<TypeMap>>,
@@ -447,6 +630,13 @@ pub struct WasmTransport {
     max_message_size: u32,
 }
 impl WasmTransport {
+    pub(crate) fn protocol(&self) -> &'static str {
+        match &self.connection {
+            BrowserConnection::WebTransport(_) => "webtransport",
+            BrowserConnection::WebSocket(_) => "websocket",
+        }
+    }
+
     pub(crate) fn enable_application_frames(&self) {
         self.receiver
             .set_max_message_size(self.max_message_size as u64);
@@ -464,41 +654,126 @@ impl WasmTransport {
         max: u32,
         limits: Option<DecodeLimits>,
     ) -> Result<Self, JsValue> {
-        let constructor = js_sys::Reflect::get(&js_sys::global(), &"WebTransport".into())?
-            .dyn_into::<js_sys::Function>()?;
-        let arguments = js_sys::Array::new();
-        arguments.push(&url.into());
-        if let Some(hashes) = hashes {
-            let entries = js_sys::Array::new();
-            for hash in hashes {
-                let (algorithm, value) = hash.split_once(':').unwrap_or(("sha-256", &hash));
-                let entry = js_sys::Object::new();
-                let bytes = hex::decode(value).map_err(|_| js_error("invalid certificate hash"))?;
-                js_sys::Reflect::set(&entry, &"algorithm".into(), &algorithm.into())?;
-                js_sys::Reflect::set(
-                    &entry,
-                    &"value".into(),
-                    &js_sys::Uint8Array::from(bytes.as_slice()),
-                )?;
-                entries.push(&entry);
-            }
-            let options = js_sys::Object::new();
-            js_sys::Reflect::set(&options, &"serverCertificateHashes".into(), &entries)?;
-            arguments.push(&options);
+        let mut config = ConnectionConfig::new(url.to_owned());
+        config.server_certificate_hashes = hashes;
+        config.max_message_size = max;
+        let (transport, ()) =
+            Self::connect_with_bootstrap(&config, limits, || true, async |_| Ok(())).await?;
+        Ok(transport)
+    }
+
+    pub(crate) async fn connect_with_bootstrap<T>(
+        config: &ConnectionConfig,
+        limits: Option<DecodeLimits>,
+        current: impl Fn() -> bool,
+        mut bootstrap: impl AsyncFnMut(&Self) -> Result<T, BootstrapError>,
+    ) -> Result<(Self, T), JsValue> {
+        let url = web_sys::Url::new(&config.url)?;
+        let protocol = url.protocol();
+        if !matches!(protocol.as_str(), "https:" | "wss:")
+            || !url.username().is_empty()
+            || !url.password().is_empty()
+            || !url.hash().is_empty()
+        {
+            return Err(js_error(
+                "MTP requires an HTTPS or WSS URL without user information or a fragment",
+            ));
         }
-        let inner = js_sys::Reflect::construct(&constructor, &arguments)?;
-        promise(js_sys::Reflect::get(&inner, &"ready".into())).await?;
-        let connection = BrowserConnection {
-            inner,
-            incoming: Rc::new(RefCell::new(None)),
-            closed: Rc::new(RefCell::new(None)),
-            accept: Rc::new(tokio::sync::Mutex::new(None)),
-        };
+        let allow_web_transport = config.allow_web_transport && protocol == "https:";
+        if !allow_web_transport && !config.allow_web_socket {
+            return Err(js_error(
+                "no allowed MTP transport is available in the browser",
+            ));
+        }
+        // Browser WebSocket cannot enforce a WebTransport certificate pin.
+        let allow_web_socket =
+            config.allow_web_socket && config.server_certificate_hashes.is_none();
+
+        let max = config.max_message_size;
         let policy = Arc::new(Policy {
             send_mode: SendMode::SingleStreamPerMessage,
             max_message_size: max as u64,
             ..Policy::default()
         });
+
+        let candidates = [
+            (BrowserTransport::WebTransport, allow_web_transport),
+            (BrowserTransport::WebSocket, allow_web_socket),
+        ];
+        let mut web_transport_error = None;
+        let mut last_bootstrap_failure = None;
+        for (candidate, allowed) in candidates {
+            if !allowed {
+                continue;
+            }
+            if !current() {
+                return Err(js_error("connection attempt superseded"));
+            }
+            let has_fallback = candidate == BrowserTransport::WebTransport && allow_web_socket;
+            let (connection, inner) = match candidate
+                .open(config, &url, &policy, has_fallback)
+                .await
+            {
+                Ok(connection) => connection,
+                Err(error) if has_fallback => {
+                    web_transport_error = Some(error);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(last_bootstrap_failure
+                            .map(from_communication_error)
+                            .or_else(|| {
+                                web_transport_error.map(|previous| {
+                                    js_error(format!(
+                                        "MTP transports failed: WebTransport: {previous:?}. WebSocket: {error:?}"
+                                    ))
+                                })
+                            })
+                            .unwrap_or(error));
+                }
+            };
+
+            let transport = Self::from_connection(connection, inner, policy.clone(), limits, max);
+            let mut attempt = PendingBootstrap(Some(&transport));
+            let deadline = if has_fallback {
+                BOOTSTRAP_FALLBACK_TIMEOUT
+            } else {
+                policy.read_timeout
+            };
+            let outcome = tokio_with_wasm::time::timeout(deadline, bootstrap(&transport))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CommunicationError::timeout(TransportPhase::Handshake).into())
+                });
+            if !current() {
+                return Err(js_error("connection attempt superseded"));
+            }
+            match outcome {
+                Ok(opened) => {
+                    attempt.0 = None;
+                    drop(attempt);
+                    return Ok((transport, opened));
+                }
+                Err(BootstrapError::Transport(error))
+                    if has_fallback && error.is_transport_failure() =>
+                {
+                    last_bootstrap_failure = Some(error);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(js_error(
+            "WebSocket cannot enforce WebTransport certificate hashes",
+        ))
+    }
+
+    fn from_connection(
+        connection: BrowserConnection,
+        inner: JsValue,
+        policy: Arc<Policy>,
+        limits: Option<DecodeLimits>,
+        max: u32,
+    ) -> Self {
         let sender = GenericSender::new(connection.clone(), policy.clone());
         let receiver = GenericReceiver::new(connection.clone(), policy);
         let transport_limits = DecodeLimits::for_transport_message_size(max as u64);
@@ -506,17 +781,18 @@ impl WasmTransport {
             .map(|l| l.intersection(transport_limits))
             .unwrap_or(transport_limits);
         receiver.set_decode_limits(limits);
-        Ok(Self {
+        Self {
             connection,
+            inner,
             sender,
             receiver,
             type_map: Rc::new(RefCell::new(TypeMap::latest())),
             limits,
             max_message_size: max,
-        })
+        }
     }
     pub fn inner(&self) -> &JsValue {
-        &self.connection.inner
+        &self.inner
     }
     pub fn set_type_map(&self, map: &TypeMap) {
         *self.type_map.borrow_mut() = map.clone();
@@ -557,8 +833,7 @@ impl WasmTransport {
         mut on_message: F,
         on_error: js_sys::Function,
     ) {
-        self.receiver
-            .set_max_message_size(self.max_message_size as u64);
+        self.enable_application_frames();
         loop {
             match self.receiver.receive().await {
                 Ok(message) => match message
@@ -586,4 +861,110 @@ impl WasmTransport {
     pub fn close(&self) {
         self.connection.close(0, b"mtp-close");
     }
+}
+
+const FALLBACK_TIMEOUT: Duration = Duration::from_secs(3);
+const CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
+const BOOTSTRAP_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BrowserTransport {
+    WebTransport,
+    WebSocket,
+}
+
+impl BrowserTransport {
+    async fn open(
+        self,
+        config: &ConnectionConfig,
+        url: &web_sys::Url,
+        policy: &Policy,
+        has_fallback: bool,
+    ) -> Result<(BrowserConnection, JsValue), JsValue> {
+        match self {
+            Self::WebTransport => {
+                let timeout = if has_fallback {
+                    FALLBACK_TIMEOUT
+                } else {
+                    CONNECTION_TIMEOUT
+                };
+                let connection = open_web_transport(
+                    &config.url,
+                    config.server_certificate_hashes.as_deref(),
+                    timeout,
+                )
+                .await?;
+                let inner = connection.inner.clone();
+                Ok((BrowserConnection::WebTransport(connection), inner))
+            }
+            Self::WebSocket => {
+                let socket = tokio_with_wasm::time::timeout(
+                    CONNECTION_TIMEOUT,
+                    BrowserWebSocket::connect(url.clone()),
+                )
+                .await
+                .unwrap_or_else(|_| Err(js_error("MTP WebSocket connection timed out")))?;
+                let inner = socket.inner();
+                let connection =
+                    MultiplexedConnection::new(socket, MultiplexedRole::Client, policy);
+                Ok((BrowserConnection::WebSocket(connection), inner))
+            }
+        }
+    }
+}
+
+struct PendingBootstrap<'a>(Option<&'a WasmTransport>);
+
+impl Drop for PendingBootstrap<'_> {
+    fn drop(&mut self) {
+        if let Some(transport) = self.0 {
+            transport.close();
+        }
+    }
+}
+
+async fn open_web_transport(
+    url: &str,
+    hashes: Option<&[String]>,
+    timeout: Duration,
+) -> Result<WebTransportConnection, JsValue> {
+    let constructor = js_sys::Reflect::get(&js_sys::global(), &"WebTransport".into())?
+        .dyn_into::<js_sys::Function>()?;
+    let arguments = js_sys::Array::new();
+    arguments.push(&url.into());
+    if let Some(hashes) = hashes {
+        let entries = js_sys::Array::new();
+        for hash in hashes {
+            let (algorithm, value) = hash.split_once(':').unwrap_or(("sha-256", hash));
+            let entry = js_sys::Object::new();
+            let bytes = hex::decode(value).map_err(|_| js_error("invalid certificate hash"))?;
+            js_sys::Reflect::set(&entry, &"algorithm".into(), &algorithm.into())?;
+            js_sys::Reflect::set(
+                &entry,
+                &"value".into(),
+                &js_sys::Uint8Array::from(bytes.as_slice()),
+            )?;
+            entries.push(&entry);
+        }
+        let options = js_sys::Object::new();
+        js_sys::Reflect::set(&options, &"serverCertificateHashes".into(), &entries)?;
+        arguments.push(&options);
+    }
+    let inner = js_sys::Reflect::construct(&constructor, &arguments)?;
+    let ready = tokio_with_wasm::time::timeout(
+        timeout,
+        promise(js_sys::Reflect::get(&inner, &"ready".into())),
+    )
+    .await
+    .unwrap_or_else(|_| Err(js_error("MTP WebTransport connection timed out")));
+    if let Err(error) = ready {
+        let _ = call(&inner, "close", None);
+        return Err(error);
+    }
+    Ok(WebTransportConnection {
+        inner,
+        incoming: Rc::new(RefCell::new(None)),
+        closed: Rc::new(RefCell::new(None)),
+        accept: Rc::new(tokio::sync::Mutex::new(None)),
+    })
 }

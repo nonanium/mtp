@@ -11,11 +11,13 @@ mod encrypted_pipe_duplex;
 pub mod error;
 pub mod frame;
 pub mod logging;
+mod media;
 pub mod pipe;
 pub mod protected;
 pub mod relay;
 pub mod subscription;
 pub mod transport;
+mod websocket;
 
 pub use client::WasmClient;
 pub use config::{ConnectionConfig, WasmClientConfig};

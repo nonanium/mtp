@@ -7,7 +7,7 @@ pub mod handshake;
 pub use MTPConnection as Connection;
 pub use MTPHost as Host;
 pub use config::HostConfig;
-pub use config::Policy;
+pub use config::{Policy, TransportProtocol, TransportSet};
 pub use connection::{MTPConnection, MtpReceiverLike, MtpSenderLike};
 pub use engine::{HandshakeEngine, HandshakeReceiver, HandshakeResult, HandshakeSender};
 pub use error::AcceptError;

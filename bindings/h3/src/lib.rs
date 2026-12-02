@@ -1,18 +1,24 @@
 use bytes::Bytes;
+use h3::quic::{Connection, RecvStream};
+use h3_datagram::quic_traits::DatagramConnectionExt;
 use mtp_common::{CommunicationError, TransportPhase};
 use mtp_core::{TransportConnection, TransportRecvStream, TransportSendStream};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::error;
 
-pub type Session = h3_webtransport::server::WebTransportSession<h3_quinn::Connection, Bytes>;
+mod quic_adapter;
+pub use quic_adapter::{QuinnConnection, QuinnRecvStream};
+
+pub type Session<C = h3_quinn::Connection> = h3_webtransport::server::WebTransportSession<C, Bytes>;
 type H3SendStream = h3_webtransport::stream::SendStream<h3_quinn::SendStream<Bytes>, Bytes>;
-type H3RecvStream = h3_webtransport::stream::RecvStream<h3_quinn::RecvStream, Bytes>;
 
 /// h3-webtransport implementation of MTP's transport connection boundary.
-#[derive(Clone)]
-pub struct H3TransportConnection {
-    session: Arc<Session>,
+pub struct H3TransportConnection<C = h3_quinn::Connection>
+where
+    C: Connection<Bytes> + DatagramConnectionExt<Bytes>,
+{
+    session: Arc<Session<C>>,
     quinn: quinn::Connection,
 }
 
@@ -20,27 +26,38 @@ pub struct H3TransportSender {
     stream: H3SendStream,
 }
 
-pub struct H3TransportReceiver {
-    stream: H3RecvStream,
+pub struct H3TransportReceiver<R: RecvStream = h3_quinn::RecvStream> {
+    stream: h3_webtransport::stream::RecvStream<R, Bytes>,
     quinn: quinn::Connection,
     read_exact_calls: u64,
 }
 
 fn connection_error(error: quinn::ConnectionError) -> CommunicationError {
+    use quinn::ConnectionError;
     match error {
-        quinn::ConnectionError::ConnectionClosed(_)
-        | quinn::ConnectionError::ApplicationClosed(_) => CommunicationError::ClosedByPeer,
-        quinn::ConnectionError::LocallyClosed => CommunicationError::ClosedLocally,
-        quinn::ConnectionError::VersionMismatch
-        | quinn::ConnectionError::TransportError(_)
-        | quinn::ConnectionError::Reset
-        | quinn::ConnectionError::TimedOut
-        | quinn::ConnectionError::CidsExhausted => CommunicationError::ConnectionLost,
+        ConnectionError::ConnectionClosed(_) | ConnectionError::ApplicationClosed(_) => {
+            CommunicationError::ClosedByPeer
+        }
+        ConnectionError::LocallyClosed => CommunicationError::ClosedLocally,
+        ConnectionError::VersionMismatch
+        | ConnectionError::TransportError(_)
+        | ConnectionError::Reset
+        | ConnectionError::TimedOut
+        | ConnectionError::CidsExhausted => CommunicationError::ConnectionLost,
     }
 }
 
-impl H3TransportConnection {
-    pub fn new(session: Arc<Session>, quinn: quinn::Connection) -> Self {
+impl<C: Connection<Bytes> + DatagramConnectionExt<Bytes>> Clone for H3TransportConnection<C> {
+    fn clone(&self) -> Self {
+        Self {
+            session: self.session.clone(),
+            quinn: self.quinn.clone(),
+        }
+    }
+}
+
+impl<C: Connection<Bytes> + DatagramConnectionExt<Bytes>> H3TransportConnection<C> {
+    pub fn new(session: Arc<Session<C>>, quinn: quinn::Connection) -> Self {
         Self { session, quinn }
     }
 
@@ -90,7 +107,9 @@ impl TransportSendStream for H3TransportSender {
 }
 
 #[async_trait::async_trait]
-impl TransportRecvStream for H3TransportReceiver {
+impl<R: RecvStream<Buf = Bytes> + Send + Sync + Unpin> TransportRecvStream
+    for H3TransportReceiver<R>
+{
     async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), CommunicationError> {
         let first_read = self.read_exact_calls == 0;
         self.read_exact_calls += 1;
@@ -194,7 +213,7 @@ impl tokio::io::AsyncWrite for H3TransportSender {
     }
 }
 
-impl tokio::io::AsyncRead for H3TransportReceiver {
+impl<R: RecvStream<Buf = Bytes> + Unpin> tokio::io::AsyncRead for H3TransportReceiver<R> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
@@ -205,9 +224,20 @@ impl tokio::io::AsyncRead for H3TransportReceiver {
 }
 
 #[async_trait::async_trait]
-impl TransportConnection for H3TransportConnection {
+impl<C> TransportConnection for H3TransportConnection<C>
+where
+    C: Connection<
+            Bytes,
+            SendStream = h3_quinn::SendStream<Bytes>,
+            BidiStream = h3_quinn::BidiStream<Bytes>,
+        > + DatagramConnectionExt<Bytes>
+        + Send
+        + 'static,
+    C::OpenStreams: Send,
+    C::RecvStream: RecvStream<Buf = Bytes> + Send + Sync + Unpin + 'static,
+{
     type SendStream = H3TransportSender;
-    type RecvStream = H3TransportReceiver;
+    type RecvStream = H3TransportReceiver<C::RecvStream>;
 
     async fn open_uni(&self) -> Result<Self::SendStream, CommunicationError> {
         self.session

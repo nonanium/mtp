@@ -1,10 +1,10 @@
 # MTP Web Server
 
-`MTPWebServer` is a complete browser-facing HTTPS server. TCP TLS serves HTTP/1.1 and HTTP/2, while UDP QUIC serves HTTP/3 and WebTransport. Both listeners use the same certificate, router, IP address, and numeric port. Ordinary HTTP requests are handled inside the server; WebTransport MTP sessions are returned by `accept()` for application messages.
+`MTPWebServer` serves HTTP/1.1, HTTP/2, and secure WebSocket over TCP TLS. It serves HTTP/3 and WebTransport over UDP QUIC. Both listeners use the same certificate, router, IP address, and numeric port. The server handles ordinary HTTP requests and returns MTP sessions from either transport through `accept()`.
 
 `MTPWebServer` and the native `MTPHost` cannot bind the same IP and port. The TCP integration does not add the native MTP QUIC ALPN protocol to `MTPWebServer`.
 
-The repository's server example serves the compiled web client at `/`, exposes status at `/health`, and accepts WebTransport sessions at the same origin. No second TCP server is required.
+The repository's server example serves the compiled web client at `/`, exposes status at `/health`, and accepts WebTransport and secure WebSocket sessions at the same origin.
 
 ## WebServerConfig
 
@@ -15,13 +15,13 @@ The repository's server example serves the compiled web client at `/`, exposes s
 | `route_pattern(pattern, handler)` | None | Register a route with `{name}` single-segment parameters. |
 | `route_pattern_method(method, pattern, handler)` | None | Register a method-specific parameterized route. |
 | `fallback(handler)` | None | Handle requests that match no route. |
-| `mtp_path(path)` | `/` | Path for WebTransport extended CONNECT. |
-| `serve_tcp_https(enabled)` | `true` | Enable the TCP TLS listener for HTTP/1.1 and HTTP/2. |
+| `mtp_path(path)` | `/` | Path for WebTransport extended CONNECT and the `mtp-yamux-v1` WebSocket upgrade. |
+| `serve_tcp_https(enabled)` | `true` | Enable the TCP TLS listener for HTTP/1.1, HTTP/2, and secure WebSocket. |
 | `max_tcp_connections(count)` | 256 | Maximum concurrent TCP TLS connections. |
 | `tls_handshake_timeout(duration)` | 10 seconds | Maximum TCP TLS handshake duration. |
 | `max_request_body(bytes)` | 4 MiB | Maximum request body across all HTTP versions. |
-| `max_connections(count)` | 256 | Maximum concurrent QUIC/HTTP/3 connections. |
-| `request_timeout(duration)` | 30 seconds | Handler timeout across all HTTP versions. |
+| `max_connections(count)` | 256 | Limit for QUIC connections and separate shared limit for MTP sessions across both transports. |
+| `request_timeout(duration)` | 30 seconds | HTTP handler, HTTP/1.1 header, and WebSocket upgrade timeout. |
 | `drain_timeout(duration)` | 5 seconds | Graceful shutdown period across both transports. |
 | `with_metrics(metrics)` | None | Receive connection, request, and error callbacks. |
 
@@ -130,11 +130,11 @@ while let Some(connection) = server.accept().await? {
 ```
 > `MTPWebServer::new` consumes a `HostConfig` (not an `MTPHost` instance). It creates its own QUIC endpoint and does not share a port with a running `MTPHost`.
 
-`server.accept()` returns `Option<WebMTPConnection>` for each WebTransport session. Ordinary HTTP routes do not surface through `accept()` because the server dispatches them internally. `WebMTPConnection` retains the negotiated version, codec, `path`, remote address, description, sender, and receiver used by native MTP connections.
+`server.accept()` returns `Option<WebMTPConnection>` for WebTransport and secure WebSocket sessions. `WebMTPConnection` retains the negotiated version, codec, `path`, remote address, description, sender, and receiver used by native MTP connections. When declaring a pipe request type explicitly, use `PipeRequest<WebMtpSender, WebMtpReceiver, WebMtpRecvStream>`. The standalone HTTP/3 adapter types remain available through `mtp_h3`.
 
 ## Deployment
 
-For direct browser access, leave `serve_tcp_https(true)` enabled. The server advertises `h2` and `http/1.1` on TCP TLS and `h3` on UDP QUIC; WebTransport extended CONNECT is available only over HTTP/3. Both transports must present the certificate supplied by the same `HostConfig` and use the same origin port.
+For direct browser access, leave `serve_tcp_https(true)` enabled. The server advertises `h2` and `http/1.1` on TCP TLS and `h3` on UDP QUIC. WebTransport uses HTTP/3 and WebSocket upgrades use HTTP/1.1. Both transports use the certificate supplied by `HostConfig` and the same origin port. Set `HostConfig::with_allowed_transports` to restrict which MTP transports the server accepts.
 
 When a reverse proxy or another process owns TCP, use `WebServerConfig::new().serve_tcp_https(false)`. This retains the UDP HTTP/3/WebTransport endpoint and its shared router without claiming the TCP port.
 
@@ -167,7 +167,7 @@ On success, the connection has `AuthState::Authenticated`, the assigned `client_
 `MTPWebServer::new` returns `CommunicationError` for certificate parsing,
 certificate loading, and bind failures. Authentication policy is evaluated when
 WebTransport sessions are accepted, not rejected during construction.
-`accept()` returns `AcceptError` for a missing or unsupported version, a receive failure, or a send failure during the WebTransport opening handshake. HTTP route failures are reported through `WebServerMetrics::error_occurred` when metrics are configured. See [Errors](ERRORS.md) for shared error variants.
+`accept()` returns `AcceptError` for a missing or unsupported version, a receive failure, or a send failure during the MTP opening handshake. The server reports HTTP route failures through `WebServerMetrics::error_occurred` when metrics are configured. See [Errors](ERRORS.md) for shared error variants.
 
 `WebServerMetrics` has these callbacks:
 

@@ -308,6 +308,8 @@ export interface MTPPublicKeyBundleKeys {
   sigClPublicKey: Uint8Array;
 }
 
+export type MTPTransportProtocol = "webtransport" | "websocket" | "tls-tcp";
+
 export interface MTPClientOptions<
   Registry extends MTPSchemaRegistry = MTPNoSchemas,
 > {
@@ -322,6 +324,8 @@ export interface MTPClientOptions<
   credentialsStorageKey?: string;
   storage?: MTPCredentialStorage;
   serverCertificateHashes?: string[];
+  /** Restrict discovery to the supported transports in this list. */
+  allowedTransports?: MTPTransportProtocol[];
   maxMessageSize?: number;
   authTimeoutMs?: number;
   /** Require the hybrid PQ authentication proof when the host supports it. */
@@ -637,6 +641,7 @@ export interface MTPPipeWriter {
 
 export interface MTPPipeReader {
   read(): Promise<Uint8Array | null>;
+  cancel?(): void | Promise<void>;
   readonly pipeId: number;
   readonly description: string;
 }
@@ -1114,6 +1119,7 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
       credentials: options.credentials == null ? undefined : deserializeCredentials(options.credentials),
         fresh: options.nativeFresh || options.credentials === null,
         serverCertificateHashes: options.serverCertificateHashes,
+        allowedTransports: options.allowedTransports,
         maxMessageSize: options.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE,
         authTimeoutMs: options.authTimeoutMs,
         requirePq: options.requirePq ?? normalizedOptions.securityProfile.requirePq,
@@ -1218,6 +1224,13 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
     return this.raw.client.ping_ms ?? null;
   }
 
+  get transportProtocol(): MTPTransportProtocol | null {
+    const protocol = this.raw.client.transport_protocol;
+    return protocol === "webtransport" || protocol === "websocket" || protocol === "tls-tcp"
+      ? protocol
+      : null;
+  }
+
   /** The dictionary accepted on this connection, not just its version label. */
   get dictionaryIdentity(): { version: string; fingerprint: string } | null {
     const version = this.raw.client.dictionary_version;
@@ -1241,6 +1254,9 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
     const config = new ConnectionConfig(this.#options.url);
     if (this.#options.serverCertificateHashes) {
       config.server_certificate_hashes = this.#options.serverCertificateHashes;
+    }
+    if (this.#options.allowedTransports) {
+      config.allowed_transports = this.#options.allowedTransports;
     }
     if (this.#options.maxMessageSize != null) {
       config.max_message_size = this.#options.maxMessageSize;
@@ -2794,8 +2810,8 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
         await transport.call("pipe_write_record", { handle, bytes: Array.from(data) });
         sequence += 1n;
       },
-      readRecord: async () => {
-        const bytes = await transport.call<number[] | null>("pipe_read_record", { handle });
+      readRecord: async (maxPlaintextLength?: number) => {
+        const bytes = await transport.call<number[] | null>("pipe_read_record", { handle, maxPlaintextLength });
         if (bytes == null) return null;
         sequence += 1n;
         return Uint8Array.from(bytes);
@@ -2949,6 +2965,8 @@ export {
   MAX_PIPE_SESSION_OFFER,
   initiateMTPPipeSession,
   acceptMTPPipeSession,
+  initiateMTPRelayedPipeSession,
+  acceptMTPRelayedPipeSession,
   acceptMTPPipeSessionAuto,
   initiateMTPForwardSecurePipeSession,
   acceptMTPForwardSecurePipeSession,
@@ -2958,6 +2976,7 @@ export type {
   MTPWritablePipe,
   MTPPipeSessionParameters,
   MTPPipeSessionExpectation,
+  MTPRelayPipeSessionParameters,
   MTPDuplexPipe,
   MTPEncryptedPipeReaderSource,
   MTPEncryptedPipeWriterSource,

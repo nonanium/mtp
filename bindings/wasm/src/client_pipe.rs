@@ -1,7 +1,7 @@
 use crate::{
     error::js_error,
     pipe::{PipeReader, PipeWriter},
-    transport::{BrowserConnection, BrowserRecvStream, WasmTransport},
+    transport::{BrowserConnection, ConnectionRecvStream, WasmTransport},
 };
 use futures_channel::oneshot;
 use mtp_common::{PipeId, RequestId, RequestTracker};
@@ -44,13 +44,14 @@ pub(crate) fn is_expired_request(
 
 type Sender = mtp_core::GenericSender<BrowserConnection>;
 type Receiver = mtp_core::GenericReceiver<BrowserConnection>;
-type Request = PipeRequest<Sender, Receiver, BrowserRecvStream>;
+type Request = PipeRequest<Sender, Receiver, ConnectionRecvStream>;
 pub(crate) type PendingPipes = Rc<RefCell<HashMap<PipeId, Request>>>;
-pub(crate) type PendingPipeCreations = Rc<RefCell<Option<Arc<PipeDispatcher<BrowserRecvStream>>>>>;
+pub(crate) type PendingPipeCreations =
+    Rc<RefCell<Option<Arc<PipeDispatcher<ConnectionRecvStream>>>>>;
 
 #[wasm_bindgen]
 pub struct WasmPipeHandle {
-    inner: RefCell<Option<PipeHandle<Sender, BrowserRecvStream>>>,
+    inner: RefCell<Option<PipeHandle<Sender, ConnectionRecvStream>>>,
     pipe_id: PipeId,
     description: String,
 }
@@ -63,11 +64,7 @@ impl WasmPipeHandle {
             .take()
             .ok_or_else(|| js_error("handle already consumed"))?;
         match handle.wait().await.map_err(|e| js_error(e.to_string()))? {
-            Some(inner) => Ok(PipeWriter {
-                inner,
-                id: self.pipe_id,
-            }
-            .into()),
+            Some(inner) => Ok(PipeWriter::new(inner, self.pipe_id).into()),
             None => Ok(JsValue::NULL),
         }
     }
@@ -131,7 +128,7 @@ pub(crate) async fn wasm_accept_pipe(
         .accept()
         .await
         .map_err(|e| js_error(e.to_string()))?;
-    Ok(PipeReader { inner })
+    Ok(PipeReader::new(inner))
 }
 pub(crate) async fn wasm_deny_pipe(pipe_id: u32, pending: &PendingPipes) -> Result<(), JsValue> {
     let id = PipeId::new(pipe_id).ok_or_else(|| js_error("pipe id must be non-zero"))?;

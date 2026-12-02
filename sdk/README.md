@@ -1,6 +1,6 @@
 # Nonanium Transport Protocol
 
-MTP is a modular transport protocol built on QUIC. It provides versioned type maps, a binary codec, native and browser clients, host and WebTransport server implementations, and optional cryptographic authentication and end-to-end encryption.
+MTP is a modular transport protocol that discovers WebTransport, secure WebSocket, or native TLS/TCP when connecting. It provides versioned type maps, a binary codec, native and browser clients, and optional cryptographic authentication and end-to-end encryption.
 
 Security assumptions, certificate handling, authentication, cryptographic primitives, key storage, and known limitations: [Security](./docs/SECURITY.md).
 
@@ -20,7 +20,7 @@ Area-specific guides:
 - [Troubleshooting](./docs/TROUBLESHOOTING.md)
 - [Operations](./docs/OPERATIONS.md)
 
-`MTPWebServer` owns TCP TLS (HTTP/1.1 and HTTP/2) plus UDP QUIC (HTTP/3 and WebTransport) on one numeric port. It must not bind its UDP address and port as `MTPHost`: their QUIC ALPN protocols remain incompatible (`h3` for the web server, native MTP for the host).
+`MTPWebServer` serves HTTP/1.1, HTTP/2, and secure WebSocket over TCP TLS. It serves HTTP/3 and WebTransport over UDP QUIC on the same numeric port. `MTPWebServer` and `MTPHost` require separate listen addresses or ports.
 
 ## Browser SDK
 
@@ -50,13 +50,13 @@ Feature summary:
 | --- | --- | --- |
 | `serde` | Crypto serialization support | Serde implementations for crypto key types |
 | `crypto` | `mtp::crypto` | AEAD, signatures, KEM, KDF, hashing, and connection authentication support |
-| `host` | `mtp::host` | Native QUIC host and version negotiation |
-| `client` | `mtp::client` | Native QUIC client connections |
-| `native` | `mtp::native` | Native QUIC adapter; enabled automatically by `host` and `client` |
+| `host` | `mtp::host` | Native host and version negotiation |
+| `client` | `mtp::client` | Native client connections and transport discovery |
+| `native` | `mtp::native` | Native transport adapter enabled by `host` and `client` |
 | `pipes` | Pipe support in transport, host, client, and web server | Raw and encrypted byte streams |
 | `files` | `mtp::files` | `.mk` keyrings and `.mpkb` public bundles; also enables `crypto` |
 | `raw` | Raw file APIs | Legacy plaintext keyring migration APIs |
-| `web-server` | `mtp::webserver` | HTTPS server with HTTP/1.1, HTTP/2, HTTP/3, and WebTransport MTP sessions |
+| `web-server` | `mtp::webserver` | HTTPS server with HTTP/1.1, HTTP/2, HTTP/3, and MTP over WebTransport or WebSocket |
 | `full-server` | Native host and web-server surface | `host`, `web-server`, `crypto`, and `pipes` together |
 | `tls` | `mtp::crypto::tls` | Development self-signed certificate generation |
 | `insecure-tls` | Lower-level transport | Development-only certificate verification bypass, gated by `MTP_INSECURE_TLS=1` |
@@ -78,7 +78,7 @@ The codec encodes and decodes MTP frames using Communication Types and Data Type
 
 ### Core and bindings
 
-`mtp-core` owns portable framing, retry, limit, and policy decisions. The crates under `bindings/` adapt those decisions to native wtransport, H3 WebTransport, and browser WebTransport. Native `Sender` and `Receiver` retain their connection metadata API while sharing the portable policy and framing rules.
+`mtp-core` owns portable framing, retry, and transport policies. Native and browser bindings share those rules across transports. TCP transports use Yamux to carry independent MTP streams.
 
 `mtp-pipes` owns pipe negotiation, deadlines, cancellation and encrypted records.
 It depends on core transport interfaces, common protocol types and codec, with
@@ -97,7 +97,7 @@ The host crate provides `MTPHost`, registry-backed version negotiation, optional
 
 The native client provides unauthenticated connections, authenticated login, and registration when the `crypto` feature is enabled. See [Native Client](./docs/NATIVE-CLIENT.md).
 
-The browser client uses the `mtp` SDK over WebTransport. See [WASM Client](./docs/WASM-CLIENT.md).
+The browser client uses the `mtp` SDK over WebTransport or secure WebSocket. See [WASM Client](./docs/WASM-CLIENT.md).
 
 ### Common
 

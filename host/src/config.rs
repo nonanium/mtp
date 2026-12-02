@@ -17,7 +17,7 @@ use std::time::{Duration as StdDuration, Instant};
 #[cfg(feature = "crypto")]
 use tokio::time::Duration;
 
-pub use mtp_native::Policy;
+pub use mtp_native::{Policy, TransportProtocol, TransportSet};
 
 /// Callback that looks up a registered client by ID.
 ///
@@ -424,6 +424,7 @@ pub struct HostConfig {
     pub tls_key: Vec<u8>,
 
     pub policy: Policy,
+    pub allowed_transports: TransportSet,
     pub send_pongs: bool,
     /// Maximum native transport handshakes admitted at once.
     pub max_transport_handshakes: usize,
@@ -468,6 +469,7 @@ impl HostConfig {
             tls_fullchain,
             tls_key,
             policy: Policy::default(),
+            allowed_transports: TransportSet::default(),
             send_pongs: true,
             max_transport_handshakes: 64,
             max_pending_connections: 64,
@@ -512,6 +514,11 @@ impl HostConfig {
 
     pub fn with_policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    pub fn with_allowed_transports(mut self, allowed_transports: TransportSet) -> Self {
+        self.allowed_transports = allowed_transports;
         self
     }
 

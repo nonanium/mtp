@@ -1,5 +1,12 @@
+use mtp_pipes::PipeCancellation;
 use serde::Serialize;
-use std::{collections::HashMap, sync::Arc};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::Mutex,
@@ -13,7 +20,13 @@ enum Capability {
     EncryptedReader(mtp_pipes::EncryptedPipeReader<mtp_native::PipeReader>),
 }
 
-type PipeCapability = Arc<Mutex<Option<Capability>>>;
+#[derive(Default)]
+struct PipeCapability {
+    inner: Mutex<Option<Capability>>,
+    cancellation: PipeCancellation,
+    writable: AtomicBool,
+}
+
 type PipeOffers = HashMap<
     (String, u32),
     mtp_pipes::PipeRequest<mtp_native::Sender, mtp_native::Receiver, mtp_native::NativeRecvStream>,
@@ -21,9 +34,8 @@ type PipeOffers = HashMap<
 
 #[derive(Default)]
 pub struct Pipes {
-    handles: Mutex<HashMap<(String, String), PipeCapability>>,
+    handles: Mutex<HashMap<(String, String), Arc<PipeCapability>>>,
     offers: Mutex<PipeOffers>,
-    cancellations: Mutex<HashMap<(String, String), Arc<tokio::sync::Notify>>>,
 }
 
 #[derive(Serialize)]
@@ -38,21 +50,14 @@ pub struct PipeInfo {
 
 impl Pipes {
     pub async fn invalidate(&self, name: &str) {
-        self.handles
-            .lock()
-            .await
-            .retain(|(owner, _), _| owner != name);
-        self.cancellations
-            .lock()
-            .await
-            .retain(|(owner, _), notify| {
-                if owner == name {
-                    notify.notify_one();
-                    false
-                } else {
-                    true
-                }
-            });
+        self.handles.lock().await.retain(|(owner, _), entry| {
+            if owner == name {
+                entry.cancellation.cancel();
+                false
+            } else {
+                true
+            }
+        });
         let mut offers = self.offers.lock().await;
         let ids: Vec<_> = offers
             .keys()
@@ -74,8 +79,8 @@ impl Pipes {
         options: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let entry = self.lookup(name, &info.handle).await?;
-        let mut entry = entry.lock().await;
-        let Some(Capability::Writer(writer)) = entry.take() else {
+        let mut inner = entry.inner.lock().await;
+        let Some(Capability::Writer(writer)) = inner.take() else {
             return Err("pipe is not a writer".into());
         };
         let recipient = crate::protected_commands::integer(options, "recipientId")?;
@@ -110,17 +115,20 @@ impl Pipes {
             "dual" => true,
             _ => return Err("invalid signature suite".into()),
         };
-        let writer = mtp_pipes::initiate_group_pipe_session_with_suite(
-            writer,
-            params,
-            keys,
-            &recipients,
-            dual,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let writer = entry
+            .cancellation
+            .run(mtp_pipes::initiate_group_pipe_session_with_suite(
+                writer,
+                params,
+                keys,
+                &recipients,
+                dual,
+            ))
+            .await
+            .ok_or("pipe was cancelled")?
+            .map_err(|e| e.to_string())?;
         let context = context_value(writer.context());
-        *entry = Some(Capability::EncryptedWriter(writer));
+        *inner = Some(Capability::EncryptedWriter(writer));
         Ok(context)
     }
     pub async fn encrypt_reader(
@@ -132,8 +140,8 @@ impl Pipes {
         options: &serde_json::Value,
     ) -> Result<serde_json::Value, String> {
         let entry = self.lookup(name, &info.handle).await?;
-        let mut entry = entry.lock().await;
-        let Some(Capability::Reader(reader)) = entry.take() else {
+        let mut inner = entry.inner.lock().await;
+        let Some(Capability::Reader(reader)) = inner.take() else {
             return Err("pipe is not a reader".into());
         };
         let sender = crate::protected_commands::integer(options, "senderId")?;
@@ -148,45 +156,70 @@ impl Pipes {
             .transpose()?
             .unwrap_or(0);
         let public = crate::protected_commands::bundles(options, "senderPublicKeys")?;
-        let reader = mtp_pipes::accept_pipe_session_auto(
-            reader,
-            mtp_common::PipeId::new(info.pipe_id).ok_or("invalid pipe ID")?,
-            sender,
-            recipient,
-            purpose,
-            direction,
-            keys,
-            &public,
-            crate::protected_commands::policy(options)?,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let reader = entry
+            .cancellation
+            .run(mtp_pipes::accept_pipe_session_auto(
+                reader,
+                mtp_common::PipeId::new(info.pipe_id).ok_or("invalid pipe ID")?,
+                sender,
+                recipient,
+                purpose,
+                direction,
+                keys,
+                &public,
+                crate::protected_commands::policy(options)?,
+            ))
+            .await
+            .ok_or("pipe was cancelled")?
+            .map_err(|e| e.to_string())?;
         let context = context_value(reader.context());
-        *entry = Some(Capability::EncryptedReader(reader));
+        *inner = Some(Capability::EncryptedReader(reader));
         Ok(context)
     }
     pub async fn write_record(&self, name: &str, handle: &str, bytes: &[u8]) -> Result<(), String> {
         let entry = self.lookup(name, handle).await?;
-        let mut entry = entry.lock().await;
-        let Some(Capability::EncryptedWriter(writer)) = entry.as_mut() else {
+        let mut inner = entry.inner.lock().await;
+        let Some(Capability::EncryptedWriter(writer)) = inner.as_mut() else {
             return Err("pipe is not an encrypted writer".into());
         };
-        if let Err(error) = writer.write_record(bytes).await {
-            entry.take();
+        if let Err(error) = entry
+            .cancellation
+            .run(writer.write_record(bytes))
+            .await
+            .ok_or("pipe was cancelled")?
+        {
+            if let Some(Capability::EncryptedWriter(writer)) = inner.take() {
+                let _ = writer.abort().abort();
+            }
             return Err(error.to_string());
         }
         Ok(())
     }
-    pub async fn read_record(&self, name: &str, handle: &str) -> Result<Option<Vec<u8>>, String> {
+    pub async fn read_record(
+        &self,
+        name: &str,
+        handle: &str,
+        max_plaintext_length: Option<usize>,
+    ) -> Result<Option<Vec<u8>>, String> {
         let entry = self.lookup(name, handle).await?;
-        let mut entry = entry.lock().await;
-        let Some(Capability::EncryptedReader(reader)) = entry.as_mut() else {
+        let mut inner = entry.inner.lock().await;
+        let Some(Capability::EncryptedReader(reader)) = inner.as_mut() else {
             return Err("pipe is not an encrypted reader".into());
         };
-        match reader.read_record().await {
+        let result = entry
+            .cancellation
+            .run(async {
+                match max_plaintext_length {
+                    Some(limit) => reader.read_record_with_limit(limit).await,
+                    None => reader.read_record().await,
+                }
+            })
+            .await
+            .ok_or("pipe was cancelled")?;
+        match result {
             Ok(value) => Ok(value),
             Err(error) => {
-                entry.take();
+                inner.take();
                 Err(error.to_string())
             }
         }
@@ -201,11 +234,10 @@ impl Pipes {
         let handle = uuid::Uuid::new_v4().to_string();
         self.handles.lock().await.insert(
             (name.into(), handle.clone()),
-            Arc::new(Mutex::new(Some(capability))),
-        );
-        self.cancellations.lock().await.insert(
-            (name.into(), handle.clone()),
-            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(PipeCapability {
+                inner: Mutex::new(Some(capability)),
+                ..PipeCapability::default()
+            }),
         );
         PipeInfo {
             handle,
@@ -214,11 +246,7 @@ impl Pipes {
             context: None,
         }
     }
-    async fn lookup(
-        &self,
-        name: &str,
-        handle: &str,
-    ) -> Result<Arc<Mutex<Option<Capability>>>, String> {
+    async fn lookup(&self, name: &str, handle: &str) -> Result<Arc<PipeCapability>, String> {
         self.handles
             .lock()
             .await
@@ -261,26 +289,22 @@ impl Pipes {
     }
     pub async fn wait(&self, name: &str, handle: &str) -> Result<Option<PipeInfo>, String> {
         let entry = self.lookup(name, handle).await?;
-        let mut entry = entry.lock().await;
-        let Some(Capability::Pending(pending)) = entry.take() else {
+        let mut inner = entry.inner.lock().await;
+        let Some(Capability::Pending(pending)) = inner.take() else {
             return Err("pipe is not pending".into());
         };
         let pipe_id = pending.pipe_id_value().get();
         let description = pending.description().to_owned();
-        let cancellation = self
-            .cancellations
-            .lock()
+        let accepted = entry
+            .cancellation
+            .run(pending.wait())
             .await
-            .get(&(name.into(), handle.into()))
-            .cloned()
-            .ok_or("released pipe handle")?;
-        let accepted = tokio::select! {
-            result = pending.wait() => result.map_err(|e| e.to_string())?,
-            _ = cancellation.notified() => return Err("pipe negotiation cancelled".into()),
-        };
+            .ok_or("pipe negotiation cancelled")?
+            .map_err(|e| e.to_string())?;
         match accepted {
             Some(writer) => {
-                *entry = Some(Capability::Writer(writer));
+                *inner = Some(Capability::Writer(writer));
+                entry.writable.store(true, Ordering::Release);
                 Ok(Some(PipeInfo {
                     handle: handle.into(),
                     pipe_id,
@@ -316,26 +340,36 @@ impl Pipes {
     }
     pub async fn write(&self, name: &str, handle: &str, bytes: &[u8]) -> Result<(), String> {
         let entry = self.lookup(name, handle).await?;
-        let mut entry = entry.lock().await;
-        let Some(Capability::Writer(writer)) = entry.as_mut() else {
+        let mut inner = entry.inner.lock().await;
+        let Some(Capability::Writer(writer)) = inner.as_mut() else {
             return Err("pipe is not a raw writer".into());
         };
-        if let Err(error) = writer.write_all(bytes).await {
-            entry.take();
+        if let Err(error) = entry
+            .cancellation
+            .run(writer.write_all(bytes))
+            .await
+            .ok_or("pipe was cancelled")?
+        {
+            inner.take();
             return Err(error.to_string());
         }
         Ok(())
     }
     pub async fn read(&self, name: &str, handle: &str) -> Result<Option<Vec<u8>>, String> {
         let entry = self.lookup(name, handle).await?;
-        let mut entry = entry.lock().await;
-        let Some(Capability::Reader(reader)) = entry.as_mut() else {
+        let mut inner = entry.inner.lock().await;
+        let Some(Capability::Reader(reader)) = inner.as_mut() else {
             return Err("pipe is not a raw reader".into());
         };
         let mut bytes = vec![0; 64 * 1024];
-        match reader.read(&mut bytes).await {
+        match entry
+            .cancellation
+            .run(reader.read(&mut bytes))
+            .await
+            .ok_or("pipe was cancelled")?
+        {
             Ok(0) => {
-                entry.take();
+                inner.take();
                 Ok(None)
             }
             Ok(count) => {
@@ -343,35 +377,51 @@ impl Pipes {
                 Ok(Some(bytes))
             }
             Err(error) => {
-                entry.take();
+                inner.take();
                 Err(error.to_string())
             }
         }
     }
     pub async fn close(&self, name: &str, handle: &str, abort: bool) -> Result<(), String> {
-        if let Some(cancellation) = self
-            .cancellations
-            .lock()
-            .await
-            .remove(&(name.into(), handle.into()))
-        {
-            cancellation.notify_one();
-        }
-        let entry = self
-            .handles
-            .lock()
-            .await
-            .remove(&(name.into(), handle.into()))
+        let key = (name.into(), handle.into());
+        let mut handles = self.handles.lock().await;
+        let entry = handles
+            .get(&key)
+            .cloned()
             .ok_or("invalid or foreign pipe handle")?;
-        match entry.lock().await.take() {
-            Some(Capability::EncryptedWriter(writer)) if !abort => {
-                writer.finish().await.map_err(|e| e.to_string())
+        if !abort && entry.writable.load(Ordering::Acquire) {
+            drop(handles);
+            let mut inner = entry.inner.lock().await;
+            let finished = entry
+                .cancellation
+                .run(async {
+                    match inner.as_mut() {
+                        Some(Capability::EncryptedWriter(writer)) => {
+                            writer.finish_in_place().await.map_err(|e| e.to_string())
+                        }
+                        Some(Capability::Writer(writer)) => {
+                            writer.finish_in_place().await.map_err(|e| e.to_string())
+                        }
+                        _ => Ok(()),
+                    }
+                })
+                .await
+                .ok_or("pipe was cancelled")?;
+            inner.take();
+            self.handles.lock().await.remove(&key);
+            return finished;
+        }
+
+        handles.remove(&key);
+        entry.cancellation.cancel();
+        drop(handles);
+        match entry.inner.lock().await.take() {
+            Some(Capability::EncryptedWriter(writer)) => {
+                writer.abort().abort().map_err(|e| e.to_string())
             }
             Some(Capability::Pending(pending)) => pending.cancel().await.map_err(|e| e.to_string()),
-            Some(Capability::Writer(mut writer)) if abort => {
-                writer.abort().map_err(|e| e.to_string())
-            }
-            Some(Capability::Writer(writer)) => writer.finish().await.map_err(|e| e.to_string()),
+            Some(Capability::Writer(mut writer)) => writer.abort().map_err(|e| e.to_string()),
+            Some(Capability::Reader(reader)) => reader.stop(0).map_err(|e| e.to_string()),
             _ => Ok(()),
         }
     }
@@ -392,7 +442,7 @@ mod tests {
         let handle = uuid::Uuid::new_v4().to_string();
         pipes.handles.lock().await.insert(
             ("account".into(), handle.clone()),
-            Arc::new(Mutex::new(None)),
+            Arc::new(PipeCapability::default()),
         );
         assert!(pipes.lookup("other", &handle).await.is_err());
         assert!(pipes.lookup("account", &handle).await.is_ok());

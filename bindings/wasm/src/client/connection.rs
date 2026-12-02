@@ -27,12 +27,7 @@ impl WasmClient {
     }
 
     pub(super) fn set_state(&self, new_state: ConnectionState) {
-        set_shared_state(
-            &self.state,
-            &self.pending_state_callbacks,
-            self.state_callback.as_ref(),
-            new_state,
-        );
+        set_shared_state(&self.state, &self.state_callback, new_state);
     }
 
     pub(super) fn set_state_if_current(&self, generation: u32, new_state: ConnectionState) {

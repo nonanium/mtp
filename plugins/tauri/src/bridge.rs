@@ -204,11 +204,12 @@ async fn mtp_pipe_write_record(
 async fn mtp_pipe_read_record(
     name: String,
     handle: String,
+    max_plaintext_length: Option<usize>,
     state: State<'_, Bridge>,
 ) -> Result<Option<Vec<u8>>, crate::BridgeError> {
     state
         .pipes
-        .read_record(&name, &handle)
+        .read_record(&name, &handle, max_plaintext_length)
         .await
         .map_err(Into::into)
 }
@@ -641,11 +642,21 @@ async fn mtp_dictionary_identity(
         .attach(&name)
         .await
         .ok_or("connection is not initialized")?;
-    let dictionary = session.connection().codec.type_map();
+    let connection = session.connection();
+    let dictionary = connection.codec.type_map();
     let fingerprint = dictionary
         .fingerprint_hex()
         .ok_or("connection dictionary has no fingerprint")?;
-    Ok(serde_json::json!({ "version": dictionary.version.to_string(), "fingerprint": fingerprint }))
+    let transport_protocol = match connection.sender.transport_protocol() {
+        mtp_native::TransportProtocol::WebTransport => "webtransport",
+        mtp_native::TransportProtocol::WebSocket => "websocket",
+        mtp_native::TransportProtocol::TlsTcp => "tls-tcp",
+    };
+    Ok(serde_json::json!({
+        "version": dictionary.version.to_string(),
+        "fingerprint": fingerprint,
+        "transportProtocol": transport_protocol,
+    }))
 }
 
 #[tauri::command]

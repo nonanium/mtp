@@ -262,7 +262,15 @@ impl<S: AsyncWrite + Unpin> EncryptedPipeWriter<S> {
     /// Authenticate stream completion with a final empty record before
     /// closing the underlying transport.
     pub async fn finish(mut self) -> Result<(), EncryptedPipeError> {
+        self.finish_in_place().await
+    }
+
+    /// Finish while retaining ownership so cancellation can reset the transport.
+    pub async fn finish_in_place(&mut self) -> Result<(), EncryptedPipeError> {
         if self.state != PipeStreamState::Open {
+            if self.state == PipeStreamState::InProgress {
+                self.poison();
+            }
             return Err(EncryptedPipeError::InvalidState);
         }
         self.state = PipeStreamState::InProgress;
@@ -271,6 +279,7 @@ impl<S: AsyncWrite + Unpin> EncryptedPipeWriter<S> {
             return Err(error);
         }
         self.state = PipeStreamState::Finalized;
+        self.chain_key.zeroize();
         if let Err(error) = self.stream.shutdown().await {
             self.poison();
             return Err(error.into());
@@ -324,6 +333,15 @@ impl<R: AsyncRead + Unpin> EncryptedPipeReader<R> {
     /// Read and authenticate the next record. `None` is returned only after a
     /// valid authenticated final record; transport EOF alone is truncation.
     pub async fn read_record(&mut self) -> Result<Option<Vec<u8>>, EncryptedPipeError> {
+        self.read_record_with_limit(MAX_ENCRYPTED_PIPE_RECORD - XCHACHA_OVERHEAD)
+            .await
+    }
+
+    /// Read a record while bounding its plaintext length before allocation.
+    pub async fn read_record_with_limit(
+        &mut self,
+        max_plaintext_len: usize,
+    ) -> Result<Option<Vec<u8>>, EncryptedPipeError> {
         match self.state {
             PipeStreamState::Open => {}
             PipeStreamState::Finalized => return Ok(None),
@@ -335,7 +353,7 @@ impl<R: AsyncRead + Unpin> EncryptedPipeReader<R> {
         }
 
         self.state = PipeStreamState::InProgress;
-        match self.read_record_inner().await {
+        match self.read_record_inner(max_plaintext_len).await {
             Ok(record) => {
                 if self.state == PipeStreamState::InProgress {
                     self.state = PipeStreamState::Open;
@@ -349,7 +367,10 @@ impl<R: AsyncRead + Unpin> EncryptedPipeReader<R> {
         }
     }
 
-    async fn read_record_inner(&mut self) -> Result<Option<Vec<u8>>, EncryptedPipeError> {
+    async fn read_record_inner(
+        &mut self,
+        max_plaintext_len: usize,
+    ) -> Result<Option<Vec<u8>>, EncryptedPipeError> {
         if self.sequence == u64::MAX {
             return Err(EncryptedPipeError::SequenceExhausted);
         }
@@ -363,7 +384,10 @@ impl<R: AsyncRead + Unpin> EncryptedPipeReader<R> {
         })?;
 
         let record_len = u32::from_be_bytes(prefix) as usize;
-        if !(XCHACHA_OVERHEAD..=MAX_ENCRYPTED_PIPE_RECORD).contains(&record_len) {
+        let max_record_len = max_plaintext_len
+            .saturating_add(XCHACHA_OVERHEAD)
+            .min(MAX_ENCRYPTED_PIPE_RECORD);
+        if !(XCHACHA_OVERHEAD..=max_record_len).contains(&record_len) {
             return Err(EncryptedPipeError::InvalidRecordLength(record_len));
         }
         let mut record_type = [0u8; RECORD_TYPE_BYTES];

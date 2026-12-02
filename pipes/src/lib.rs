@@ -11,6 +11,11 @@ mod tokio {
 
 use mtp_core::{PlatformSend, PlatformSync};
 
+mod cancellation;
+pub use cancellation::PipeCancellation;
+
+pub mod relay;
+
 mod negotiation;
 pub use negotiation::{
     PendingCreation, PendingCreationGuard, PipeDispatcher, PipeHandle, PipeReceiver, PipeRequest,
@@ -18,8 +23,12 @@ pub use negotiation::{
     fail_pending_pipes, is_expired_creation, run_dispatcher,
 };
 
+#[cfg(all(feature = "encrypted", not(target_arch = "wasm32")))]
+pub mod file;
 #[cfg(feature = "encrypted")]
 mod handshake;
+#[cfg(feature = "encrypted")]
+pub mod media;
 #[cfg(feature = "encrypted")]
 mod policy;
 #[cfg(feature = "encrypted")]

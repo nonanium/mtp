@@ -20,6 +20,7 @@ export class NativeTransport {
   publicKeys = new Uint8Array();
   state = 0;
   ping_ms: number | null = null;
+  transport_protocol: string | null = null;
   dictionary_version: string | null = null;
   dictionary_fingerprint: string | null = null;
   readonly subscriptions = new Map<number, { type: string; handler: (frame: Raw.ParsedFrame) => void }>();
@@ -99,6 +100,7 @@ export class NativeTransport {
     const generation = this.#generation;
     const attachmentId = this.#attachmentId;
     this.state = 0;
+    this.transport_protocol = null;
     this.dictionary_version = null;
     this.dictionary_fingerprint = null;
     await this.listen();
@@ -106,7 +108,7 @@ export class NativeTransport {
     const result = connected && mode === "connect" && this.clientId != null
       ? { clientId: this.clientId.toString(), state: 2 }
       : await this.call<{ clientId: string; state: number }>("connect", { mode });
-    const dictionary = await this.call<{ version: string; fingerprint: string }>("dictionary_identity");
+    const dictionary = await this.call<{ version: string; fingerprint: string; transportProtocol?: string }>("dictionary_identity");
     const compiled = compiled_dictionary_identity();
     if (!dictionary || dictionary.version !== compiled.version || dictionary.fingerprint !== compiled.fingerprint)
       throw new Error("Native connection dictionary does not match the WASM codec");
@@ -119,6 +121,7 @@ export class NativeTransport {
     }
     this.clientId = clientId;
     this.state = result.state;
+    this.transport_protocol = dictionary.transportProtocol ?? null;
     this.dictionary_version = dictionary.version;
     this.dictionary_fingerprint = dictionary.fingerprint;
     return this.clientId;
@@ -142,6 +145,7 @@ export class NativeTransport {
     const attachmentId = this.#attachmentId;
     this.#attachmentId = globalThis.crypto.randomUUID();
     this.state = 0;
+    this.transport_protocol = null;
     this.dictionary_version = null;
     this.dictionary_fingerprint = null;
     void this.call("detach", { attachmentId }).catch(this.report);
