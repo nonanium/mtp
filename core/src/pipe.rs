@@ -4,6 +4,9 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::warn;
 
+/// Stream stop code for an eager pipe the receiver did not accept.
+pub const EAGER_PIPE_REJECTED_CODE: u32 = 0x4550;
+
 #[derive(Debug)]
 pub struct PipeWriter<S> {
     pub(crate) stream: S,
@@ -53,6 +56,7 @@ pub struct PipeReader<R> {
     pub(crate) stream: R,
     pub(crate) description: String,
     pub(crate) pipe_id: PipeId,
+    pub(crate) eager: bool,
 }
 
 impl<R> PipeReader<R> {
@@ -61,6 +65,7 @@ impl<R> PipeReader<R> {
             stream,
             description,
             pipe_id,
+            eager: false,
         }
     }
 
@@ -74,6 +79,11 @@ impl<R> PipeReader<R> {
 
     pub fn description(&self) -> &str {
         &self.description
+    }
+
+    /// Whether this stream was opened without the request/response handshake.
+    pub fn is_eager(&self) -> bool {
+        self.eager
     }
 
     pub fn pipe_id_value(&self) -> PipeId {

@@ -26,7 +26,7 @@ use tokio::time::timeout;
 use web_time::Instant;
 
 #[cfg(feature = "pipes")]
-use crate::pipe::{PipeReader, PipeWriter};
+use crate::pipe::{EAGER_PIPE_REJECTED_CODE, PipeReader, PipeWriter};
 
 #[cfg(feature = "pipes")]
 #[derive(Debug)]
@@ -145,6 +145,12 @@ impl<C: TransportConnection> GenericSender<C> {
         if let Some(error) = self.connection.close_reason() {
             return Err(error);
         }
+        #[cfg(feature = "pipes")]
+        if is_eager_pipe_request(value) {
+            return Err(CommunicationError::ProtocolViolation(
+                "eager PipeRequest must be sent using open_eager_pipe_id".into(),
+            ));
+        }
         if let Some(version) = value.get_str(DataType::Version) {
             tracing::debug!(
                 message_type = ?value.get_type(),
@@ -213,12 +219,35 @@ impl<C: TransportConnection> GenericSender<C> {
         pipe_id: PipeId,
         description: &str,
     ) -> Result<PipeWriter<C::SendStream>, CommunicationError> {
+        self.open_pipe_stream(pipe_id, description, false).await
+    }
+
+    /// Open a pipe stream without a prior request/response handshake.
+    ///
+    /// The peer must enable [`Policy::accept_eager_pipes`]; otherwise it stops
+    /// the stream and later writes fail. WebTransport reports [`EAGER_PIPE_REJECTED_CODE`].
+    #[cfg(feature = "pipes")]
+    pub async fn open_eager_pipe_id(
+        &self,
+        pipe_id: PipeId,
+        description: &str,
+    ) -> Result<PipeWriter<C::SendStream>, CommunicationError> {
+        self.open_pipe_stream(pipe_id, description, true).await
+    }
+
+    #[cfg(feature = "pipes")]
+    async fn open_pipe_stream(
+        &self,
+        pipe_id: PipeId,
+        description: &str,
+        eager: bool,
+    ) -> Result<PipeWriter<C::SendStream>, CommunicationError> {
         if self.parallel_multi_stream_sends_enabled() {
             let _send_lock = self.send_lock.read().await;
-            self.open_pipe_id_locked(pipe_id, description).await
+            self.open_pipe_id_locked(pipe_id, description, eager).await
         } else {
             let _send_lock = self.send_lock.write().await;
-            self.open_pipe_id_locked(pipe_id, description).await
+            self.open_pipe_id_locked(pipe_id, description, eager).await
         }
     }
 
@@ -227,13 +256,14 @@ impl<C: TransportConnection> GenericSender<C> {
         &self,
         pipe_id: PipeId,
         description: &str,
+        eager: bool,
     ) -> Result<PipeWriter<C::SendStream>, CommunicationError> {
         if let Some(error) = self.connection.close_reason() {
             return Err(error);
         }
 
         let type_map = self.type_map.read().await.clone();
-        let request = CommunicationValue::new_with_type_map(
+        let mut request = CommunicationValue::new_with_type_map(
             mtp_codec::CommunicationType::PipeRequest,
             &type_map,
         )
@@ -242,6 +272,9 @@ impl<C: TransportConnection> GenericSender<C> {
             mtp_codec::DataType::Description,
             mtp_codec::DataValue::Str(description.to_string()),
         );
+        if eager {
+            request = request.add_typed_default(DataType::Accepted, mtp_codec::DataValue::BoolTrue);
+        }
         let frame = encode_frame(
             &request,
             self.policy.max_message_size,
@@ -314,6 +347,12 @@ impl<C: TransportConnection> GenericSender<C> {
     pub fn close_reason(&self) -> Option<CommunicationError> {
         self.connection.close_reason()
     }
+}
+
+#[cfg(feature = "pipes")]
+fn is_eager_pipe_request(value: &CommunicationValue) -> bool {
+    value.is_type(mtp_codec::CommunicationType::PipeRequest)
+        && value.get_bool(DataType::Accepted) == Some(true)
 }
 
 pub struct GenericReceiver<C: TransportConnection> {
@@ -627,7 +666,9 @@ impl<C: TransportConnection> GenericReceiver<C> {
                                 let is_pipe_request =
                                     message.is_type(mtp_codec::CommunicationType::PipeRequest);
                                 let pipe_id = message.id().and_then(PipeId::new);
+                                let eager = is_eager_pipe_request(&message);
                                 let pipe_is_expected = is_pipe_request
+                                    && !eager
                                     && pipe_id.is_some_and(|pipe_id| {
                                         expected_pipes
                                             .lock()
@@ -637,6 +678,8 @@ impl<C: TransportConnection> GenericReceiver<C> {
                                     is_pipe_request,
                                     pipe_id.map(PipeId::get),
                                     pipe_is_expected,
+                                    eager,
+                                    policy.accept_eager_pipes,
                                 ) {
                                     Ok(disposition) => disposition,
                                     Err(error) => {
@@ -649,6 +692,11 @@ impl<C: TransportConnection> GenericReceiver<C> {
                                     }
                                 };
 
+                                if disposition == FirstFrameDisposition::RejectEagerPipe {
+                                    tracing::debug!(?pipe_id, "rejected eager pipe stream without opt-in");
+                                    let _ = stream.stop(EAGER_PIPE_REJECTED_CODE);
+                                    return;
+                                }
                                 if let FirstFrameDisposition::Pipe(pipe_id) = disposition {
                                     let Some(pipe_id) = PipeId::new(pipe_id) else {
                                         unreachable!("classified pipe frames have a non-zero ID");
@@ -662,6 +710,7 @@ impl<C: TransportConnection> GenericReceiver<C> {
                                         stream,
                                         description,
                                         pipe_id,
+                                        eager,
                                     };
 
                                     tracing::debug!(?pipe_id, description = %pipe_reader.description, "classified incoming pipe stream");

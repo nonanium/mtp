@@ -27,6 +27,8 @@ pub struct Policy {
     pub pipe_decision_timeout: Duration,
     /// Maximum time an accepted peer may take to open its pipe stream.
     pub pipe_stream_open_timeout: Duration,
+    /// Accept eager pipe streams that skip the request/response handshake.
+    pub accept_eager_pipes: bool,
     pub keep_alive_interval: Option<Duration>,
     pub max_idle_timeout: Option<Duration>,
     pub force_close_delay: Duration,
@@ -56,6 +58,7 @@ impl Default for Policy {
             read_timeout: Duration::from_millis(30_000),
             pipe_decision_timeout: Duration::from_secs(30),
             pipe_stream_open_timeout: Duration::from_secs(30),
+            accept_eager_pipes: false,
             keep_alive_interval: Some(Duration::from_secs(3)),
             max_idle_timeout: Some(Duration::from_secs(30)),
             force_close_delay: Duration::from_millis(300),
@@ -102,6 +105,11 @@ impl Policy {
         self.open_stream_timeout = open_stream_timeout;
         self.write_timeout = write_timeout;
         self.read_timeout = read_timeout;
+        self
+    }
+
+    pub fn with_accept_eager_pipes(mut self, enabled: bool) -> Self {
+        self.accept_eager_pipes = enabled;
         self
     }
 

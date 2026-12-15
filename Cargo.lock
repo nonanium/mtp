@@ -2594,6 +2594,7 @@ dependencies = [
  "mtp-core",
  "mtp-host",
  "mtp-native",
+ "mtp-pipes",
  "mtp-webserver",
  "rcgen",
  "rustls",

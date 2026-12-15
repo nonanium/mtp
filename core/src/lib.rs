@@ -38,7 +38,7 @@ pub use connection::{
     DecodeRejectionCounters, DecodeRejectionCounts, GenericReceiver, GenericSender,
 };
 #[cfg(feature = "pipes")]
-pub use pipe::{PipeReader, PipeWriter};
+pub use pipe::{EAGER_PIPE_REJECTED_CODE, PipeReader, PipeWriter};
 
 pub use framing::{
     DecodeRejectionClass, RetryDisposition, classify_decode_error, classify_retry,

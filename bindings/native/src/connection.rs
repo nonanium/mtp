@@ -72,6 +72,15 @@ impl Sender {
         self.inner.open_pipe_id(pipe_id, description).await
     }
 
+    #[cfg(feature = "pipes")]
+    pub async fn open_eager_pipe_id(
+        &self,
+        pipe_id: PipeId,
+        description: &str,
+    ) -> Result<crate::pipe::PipeWriter, CommunicationError> {
+        self.inner.open_eager_pipe_id(pipe_id, description).await
+    }
+
     pub fn close_immediate(&self) {
         self.close_transport();
     }

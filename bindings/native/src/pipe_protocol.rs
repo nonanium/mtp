@@ -18,6 +18,14 @@ impl PipeSender for crate::Sender {
     ) -> Result<mtp_core::PipeWriter<Self::Writer>, mtp_common::CommunicationError> {
         self.open_pipe_id(pipe_id, description).await
     }
+
+    async fn open_eager_pipe_stream_id(
+        &self,
+        pipe_id: mtp_common::PipeId,
+        description: &str,
+    ) -> Result<mtp_core::PipeWriter<Self::Writer>, mtp_common::CommunicationError> {
+        self.open_eager_pipe_id(pipe_id, description).await
+    }
 }
 
 impl PipeReceiver<crate::NativeRecvStream> for crate::Receiver {

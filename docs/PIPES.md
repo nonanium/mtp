@@ -41,6 +41,29 @@ identity. An application that needs a cryptographic identity independent from
 transport registration must use the lower-level session functions and provide
 the endpoint IDs and key material explicitly.
 
+## Eager pipes without the handshake
+
+The receiving side opts in with `Policy::with_accept_eager_pipes(true)`. The
+sender then calls `open_eager_pipe` on the client or host connection, or
+`PipeDispatcher::open_eager`, and receives a writer at once. It skips
+`PipeRequest`/`PipeResponse`, so the first bytes leave with the stream-opening
+frame instead of after a round trip.
+
+The stream-opening `PipeRequest` frame carries `Accepted = true` to mark it as
+eager. Ordinary `PipeRequest` control messages must not set `Accepted = true`.
+The receiving dispatcher delivers a `PipeRequest` that already holds the
+reader: `is_eager` returns `true`, `accept` returns the reader without sending
+a response, and `deny` drops the stream. A pipes-enabled
+receiver without this policy stops the stream without closing the connection.
+WebTransport sends `EAGER_PIPE_REJECTED_CODE`; multiplexed transports reset
+the stream without a code. Both peers must agree on eager pipes out of band,
+for example through their configuration or an earlier application message.
+
+Eager pipes send data before the receiver decides, so the receiver may buffer
+bytes for a pipe it later denies. Keep the policy off for peers whose pipes
+must be admitted before any data arrives. The browser SDK does not expose
+eager pipes yet.
+
 ## Endpoint Encryption
 
 `initiate_pipe_session`/`accept_pipe_session` in the native transport, or
@@ -134,7 +157,7 @@ The accepting side closes its reader by consuming it or dropping it. A reader do
 | --- | --- |
 | `Rejected` | The peer denied the request. |
 | `Cancelled` | The peer withdrew the request before opening its stream. |
-| `HandshakeTimeout` | The peer did not complete the pipe handshake in time. |
+| `HandshakeTimeout` | The peer did not complete the pipe handshake in time. Eager pipes never return it. |
 | `StreamClosed` | The pipe stream ended unexpectedly. |
 | `IoError` | The underlying byte stream returned an I/O error. |
 | `ConnectionClosed` | The MTP connection closed while the pipe was active. |

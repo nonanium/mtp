@@ -173,6 +173,17 @@ impl MTPConnection {
             .await
     }
 
+    /// Open a writer immediately; the peer must enable `Policy::accept_eager_pipes`.
+    pub async fn open_eager_pipe(
+        &self,
+        description: &str,
+    ) -> Result<mtp_native::PipeWriter, mtp_common::PipeError> {
+        self.pipe_dispatcher
+            .pipes
+            .open_eager(&self.sender, description)
+            .await
+    }
+
     pub async fn receive_pipe(
         &self,
     ) -> Result<

@@ -352,6 +352,16 @@ where
             .await
     }
 
+    /// Open a writer immediately; the peer must enable `Policy::accept_eager_pipes`.
+    pub async fn open_eager_pipe(
+        &self,
+        description: &str,
+    ) -> Result<mtp_core::PipeWriter<S::Writer>, mtp_common::PipeError> {
+        self.pipe_dispatcher
+            .open_eager(&self.sender, description)
+            .await
+    }
+
     pub async fn receive_pipe(&self) -> Result<PipeRequest<S, R, P>, CommunicationError> {
         self.pipe_req_rx
             .lock()
