@@ -175,7 +175,7 @@ impl RecvStream for QuinnRecvStream {
             };
         }
 
-        // h3 0.0.8 polls for another chunk before parsing each header varint.
+        // h3 polls for another chunk before parsing each header varint.
         loop {
             if self.pending.is_empty() {
                 let Some(data) = ready!(self.poll_chunk(cx))? else {

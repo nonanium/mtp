@@ -307,8 +307,11 @@ async fn run_session_requests(
                 tracing::warn!(%error, "WebTransport request task panicked");
             }
         }
-        match session.accept_bi().await {
-            Ok(Some(h3_webtransport::server::AcceptedBi::Request(request, mut stream))) => {
+        let Ok(Some(resolver)) = session.accept_bi().await else {
+            break;
+        };
+        match resolver.resolve().await {
+            Ok(h3_webtransport::server::AcceptedBi::Request(request, mut stream)) => {
                 let request_permit = match request_permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
@@ -363,8 +366,8 @@ async fn run_session_requests(
                     }
                 });
             }
-            Ok(Some(h3_webtransport::server::AcceptedBi::BidiStream(_, _))) => {}
-            Ok(None) | Err(_) => break,
+            Ok(h3_webtransport::server::AcceptedBi::BidiStream(_, _)) => {}
+            Err(_) => break,
         }
     }
     tasks.shutdown().await;

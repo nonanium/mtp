@@ -27,6 +27,10 @@ pub enum WebMtpTransport {
     WebSocket(MultiplexedConnection),
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "avoid a heap allocation per WebTransport stream"
+)]
 pub enum WebMtpSendStream {
     WebTransport(H3TransportSender),
     WebSocket(MultiplexedSendStream),
