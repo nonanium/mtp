@@ -48,6 +48,18 @@ impl<T> PipeIo<T> {
     }
 }
 
+/// Report a peer stop as `peer-closed` with its `stopCode`; other failures leave delivery unknown.
+fn write_error(error: &std::io::Error, phase: mtp_common::TransportPhase) -> JsValue {
+    let Some(code) = mtp_common::stream_stop_code(error) else {
+        return from_communication_error(mtp_common::CommunicationError::DeliveryUnknownAt {
+            phase,
+        });
+    };
+    let error = from_communication_error(mtp_common::CommunicationError::ClosedByPeer);
+    let _ = js_sys::Reflect::set(&error, &"stopCode".into(), &JsValue::from_f64(code as f64));
+    error
+}
+
 #[wasm_bindgen]
 pub struct PipeWriter {
     inner: PipeIo<mtp_core::PipeWriter<ConnectionSendStream>>,
@@ -76,13 +88,7 @@ impl PipeWriter {
                     .ok_or_else(|| js_error("pipe writer is closed"))?;
                 tokio::io::AsyncWriteExt::write_all(writer, data)
                     .await
-                    .map_err(|_| {
-                        from_communication_error(
-                            mtp_common::CommunicationError::DeliveryUnknownAt {
-                                phase: mtp_common::TransportPhase::WriteFrame,
-                            },
-                        )
-                    })
+                    .map_err(|error| write_error(&error, mtp_common::TransportPhase::WriteFrame))
             })
             .await
     }
@@ -92,10 +98,9 @@ impl PipeWriter {
                 let writer = inner
                     .as_mut()
                     .ok_or_else(|| js_error("pipe writer is closed"))?;
-                let result = writer
-                    .finish_in_place()
+                let result = tokio::io::AsyncWriteExt::shutdown(writer)
                     .await
-                    .map_err(from_communication_error);
+                    .map_err(|error| write_error(&error, mtp_common::TransportPhase::FinishStream));
                 inner.take();
                 result
             })

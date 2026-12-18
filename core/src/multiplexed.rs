@@ -1,8 +1,10 @@
 #[cfg(target_arch = "wasm32")]
 use crate::tokio;
 use crate::{PlatformSend, Policy, TransportConnection, TransportRecvStream, TransportSendStream};
-use futures_util::io::{AsyncRead as FuturesRead, AsyncWrite as FuturesWrite};
-use mtp_common::{CommunicationError, TransportPhase};
+use futures_util::io::{
+    AsyncRead as FuturesRead, AsyncWrite as FuturesWrite, AsyncWriteExt as FuturesWriteExt,
+};
+use mtp_common::{CommunicationError, StreamStopped, TransportPhase};
 use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
@@ -17,6 +19,7 @@ pub use yamux::Mode as MultiplexedRole;
 pub const WEBSOCKET_SUBPROTOCOL: &str = "mtp-yamux-v1";
 pub const MAX_WEBSOCKET_PAYLOAD: usize = 64 * 1024;
 const MAX_STREAMS: usize = 128;
+const STOP_CODE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct MultiplexedConnection {
@@ -183,6 +186,8 @@ impl TransportConnection for MultiplexedConnection {
         Ok(MultiplexedSendStream {
             stream: Some(stream),
             finished: false,
+            stop_code: [0; 4],
+            stop_len: 0,
         })
     }
 
@@ -213,6 +218,22 @@ impl TransportConnection for MultiplexedConnection {
 pub struct MultiplexedSendStream {
     stream: Option<yamux::Stream>,
     finished: bool,
+    // Yamux resets carry no code, so a stopping receiver writes its code on the unused reverse half.
+    stop_code: [u8; 4],
+    stop_len: usize,
+}
+
+impl MultiplexedSendStream {
+    fn poll_stopped(&mut self, cx: &mut Context<'_>) -> Option<StreamStopped> {
+        while self.stop_len < 4 {
+            let stream = self.stream.as_mut()?;
+            match Pin::new(stream).poll_read(cx, &mut self.stop_code[self.stop_len..]) {
+                Poll::Ready(Ok(count)) if count > 0 => self.stop_len += count,
+                _ => return None,
+            }
+        }
+        Some(StreamStopped(u32::from_be_bytes(self.stop_code)))
+    }
 }
 
 impl ::tokio::io::AsyncWrite for MultiplexedSendStream {
@@ -221,6 +242,9 @@ impl ::tokio::io::AsyncWrite for MultiplexedSendStream {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
+        if let Some(stopped) = self.poll_stopped(cx) {
+            return Poll::Ready(Err(stopped.into()));
+        }
         match self.stream.as_mut() {
             Some(stream) => Pin::new(stream).poll_write(cx, data),
             None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
@@ -228,6 +252,9 @@ impl ::tokio::io::AsyncWrite for MultiplexedSendStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(stopped) = self.poll_stopped(cx) {
+            return Poll::Ready(Err(stopped.into()));
+        }
         match self.stream.as_mut() {
             Some(stream) => Pin::new(stream).poll_flush(cx),
             None => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
@@ -237,6 +264,9 @@ impl ::tokio::io::AsyncWrite for MultiplexedSendStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.finished {
             return Poll::Ready(Ok(()));
+        }
+        if let Some(stopped) = self.poll_stopped(cx) {
+            return Poll::Ready(Err(stopped.into()));
         }
         let Some(stream) = self.stream.as_mut().filter(|stream| !stream.is_closed()) else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -319,8 +349,21 @@ impl TransportRecvStream for MultiplexedRecvStream {
         Ok((count > 0).then_some(data))
     }
 
-    fn stop(self, _code: u32) -> Result<(), CommunicationError> {
-        drop(self);
+    fn stop(self, code: u32) -> Result<(), CommunicationError> {
+        let mut stream = self.stream;
+        // Outside a runtime the code cannot be sent; dropping still resets the stream.
+        #[cfg(not(target_arch = "wasm32"))]
+        if ::tokio::runtime::Handle::try_current().is_err() {
+            return Ok(());
+        }
+        // Send the code and FIN on the reverse half; dropping afterwards resets further inbound data.
+        tokio::spawn(async move {
+            let _ = timeout(STOP_CODE_TIMEOUT, async {
+                FuturesWriteExt::write_all(&mut stream, &code.to_be_bytes()).await?;
+                FuturesWriteExt::close(&mut stream).await
+            })
+            .await;
+        });
         Ok(())
     }
 }

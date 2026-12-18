@@ -19,19 +19,26 @@ export type MTPTransportPhase =
   | "read-frame"
   | "wait-response";
 
+/** Stream stop code a receiver sends for an eager pipe it does not accept. */
+export const EAGER_PIPE_REJECTED_CODE = 0x45;
+
 export class MTPCommunicationError extends Error {
   readonly code: MTPCommunicationErrorCode;
   readonly phase?: MTPTransportPhase;
+  /** Application code from a peer that stopped this pipe stream. */
+  readonly stopCode?: number;
 
   constructor(
     message: string,
     code: MTPCommunicationErrorCode,
     phase?: MTPTransportPhase,
+    stopCode?: number,
   ) {
     super(message);
     this.name = "MTPCommunicationError";
     this.code = code;
     this.phase = phase;
+    this.stopCode = stopCode;
   }
 }
 
@@ -53,7 +60,7 @@ export function communicationError(error: unknown): unknown {
     typeof error !== "object" ||
     error === null
   ) return error;
-  const structured = error as { message?: unknown; code?: unknown; phase?: unknown };
+  const structured = error as { message?: unknown; code?: unknown; phase?: unknown; stopCode?: unknown };
   if (typeof structured.code !== "string" || !codes.has(structured.code as MTPCommunicationErrorCode)) {
     return error;
   }
@@ -63,5 +70,6 @@ export function communicationError(error: unknown): unknown {
     typeof structured.phase === "string" && phases.has(structured.phase as MTPTransportPhase)
       ? structured.phase as MTPTransportPhase
       : undefined,
+    typeof structured.stopCode === "number" ? structured.stopCode : undefined,
   );
 }

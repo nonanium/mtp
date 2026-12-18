@@ -49,6 +49,7 @@
     "test:types": "tsc -p tsconfig.type-tests.json --noEmit",
     "test:vite": "tsc && node ../tests/js/vite-type-map.mjs",
     "test:boundary": "node --test ../tests/js/package-boundary.mjs",
+    "test:eager-pipes": "tsc && node --test ../tests/js/eager-pipes-e2e.mjs",
     "test": "pnpm run test:e2e && pnpm run test:secrets && pnpm run test:wasm-init && pnpm run test:types && pnpm run test:vite && pnpm run test:boundary"
   },
   "devDependencies": {

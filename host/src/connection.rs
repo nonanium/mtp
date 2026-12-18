@@ -120,7 +120,7 @@ impl<S, R, P> MTPConnection<S, R, P>
 where
     S: PipeSender,
     R: PipeReceiver<P>,
-    P: tokio::io::AsyncRead + Send + Unpin + 'static,
+    P: mtp_core::TransportRecvStream + 'static,
 {
     /// Construct an MTP connection from an alternative transport backend.
     ///

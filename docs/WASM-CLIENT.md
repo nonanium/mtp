@@ -572,6 +572,26 @@ await writer.close();
 
 Call `handle.cancel()` to withdraw a request before it is accepted and opened. This sends a `PipeAbort` control frame; use `writer.abort()` after a writer exists.
 
+### Eager Pipes
+
+`openEagerPipe` returns a writer at once and skips the `PipeRequest`/`PipeResponse` round trip. The peer must enable eager pipes, for example with `Policy::with_accept_eager_pipes(true)` on a native host. A peer that does not accept them stops the stream; once the stop arrives, `write` and `close` reject with an `MTPCommunicationError` whose `code` is `peer-closed` and whose `stopCode` is `EAGER_PIPE_REJECTED_CODE`:
+
+```typescript
+import { EAGER_PIPE_REJECTED_CODE, MTPCommunicationError } from "mtp";
+
+const writer = await client.openEagerPipe("file-transfer");
+try {
+  await writer.write(chunk);
+  await writer.close();
+} catch (error) {
+  if (error instanceof MTPCommunicationError && error.stopCode === EAGER_PIPE_REJECTED_CODE) {
+    // Fall back to createPipe.
+  }
+}
+```
+
+To receive eager pipes, pass `acceptEagerPipes: true` when creating the client. The pipe request handler then sees `request.eager === true`; `acceptPipe` returns the already open reader and `denyPipe` stops the stream with `EAGER_PIPE_REJECTED_CODE`. The data may arrive before the application decides; it stays in memory in the transport's flow-controlled buffer and is dropped on denial. Without a pipe request handler, eager pipes are denied at once. A request the handler leaves undecided is stopped after 30 seconds, and a later `acceptPipe` rejects. Leave the option off when every pipe must be admitted first. The Tauri native bridge does not support eager pipes.
+
 ### Encrypted Pipe Records
 
 `initiateMTPPipeSession` and `acceptMTPPipeSession` perform the signed/KEM
@@ -652,7 +672,7 @@ console.log(reader.pipeId, reader.description);
 ### Pipe Handshake
 
 1. The initiator calls `createPipe(description)`; the SDK sends a `PipeRequest` frame with a random `pipeId` and the description.
-2. The receiver's `setOnPipeRequest` callback fires with `{ pipeId, description }`.
+2. The receiver's `setOnPipeRequest` callback fires with `{ pipeId, description, eager: false }`.
 3. The receiver calls `acceptPipe(pipeId)`; the SDK sends a `PipeResponse` with `Accepted = true` and opens a new unidirectional stream for byte transport.
 4. The initiator's `handle.wait()` resolves with a `PipeWriter` bound to that stream. Sensitive applications then perform their signed/encrypted session-key setup and construct an encrypted record wrapper.
 5. If the receiver calls `denyPipe(pipeId)`, `handle.wait()` resolves with `null`.

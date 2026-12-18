@@ -184,9 +184,25 @@ impl<R: RecvStream<Buf = Bytes> + Send + Sync + Unpin> TransportRecvStream
     }
 
     fn stop(mut self, code: u32) -> Result<(), CommunicationError> {
-        h3::quic::RecvStream::stop_sending(&mut self.stream, code as u64);
+        h3::quic::RecvStream::stop_sending(
+            &mut self.stream,
+            mtp_common::webtransport_http_code(code),
+        );
         Ok(())
     }
+}
+
+fn write_error(error: std::io::Error) -> std::io::Error {
+    let stopped = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<h3::quic::StreamErrorIncoming>())
+        .and_then(|inner| match inner {
+            h3::quic::StreamErrorIncoming::StreamTerminated { error_code } => {
+                mtp_common::webtransport_stop_code(*error_code)
+            }
+            _ => None,
+        });
+    stopped.map_or(error, |code| mtp_common::StreamStopped(code).into())
 }
 
 impl tokio::io::AsyncWrite for H3TransportSender {
@@ -195,21 +211,27 @@ impl tokio::io::AsyncWrite for H3TransportSender {
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+        std::pin::Pin::new(&mut self.stream)
+            .poll_write(cx, buf)
+            .map_err(write_error)
     }
 
     fn poll_flush(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+        std::pin::Pin::new(&mut self.stream)
+            .poll_flush(cx)
+            .map_err(write_error)
     }
 
     fn poll_shutdown(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+        std::pin::Pin::new(&mut self.stream)
+            .poll_shutdown(cx)
+            .map_err(write_error)
     }
 }
 

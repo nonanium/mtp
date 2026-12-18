@@ -4,9 +4,6 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tracing::warn;
 
-/// Stream stop code for an eager pipe the receiver did not accept.
-pub const EAGER_PIPE_REJECTED_CODE: u32 = 0x4550;
-
 #[derive(Debug)]
 pub struct PipeWriter<S> {
     pub(crate) stream: S,

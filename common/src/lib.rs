@@ -20,7 +20,10 @@ pub use ping::PingTracker;
 #[cfg(feature = "pipes")]
 pub use pipe::PipeError;
 pub use request::{RequestTracker, RouteResult};
-pub use stream::{FirstFrameDisposition, classify_first_frame};
+pub use stream::{
+    EAGER_PIPE_PREAMBLE, EAGER_PIPE_REJECTED_CODE, FirstFrameDisposition, StreamStopped,
+    classify_first_frame, stream_stop_code, webtransport_http_code, webtransport_stop_code,
+};
 pub use time::{TimeError, unix_time_millis};
 
 #[cfg(feature = "test-helpers")]

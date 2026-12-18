@@ -71,6 +71,7 @@ async function normalizeCommunicationError<T>(operation: Promise<T>): Promise<T>
   }
 }
 export {
+  EAGER_PIPE_REJECTED_CODE,
   MTPCommunicationError,
   communicationError,
 } from "./communication-error.js";
@@ -104,6 +105,7 @@ import {
   createEncryptedPipe as createEncryptedPipeWithContext,
   createPipe as createPipeWithContext,
   denyPipe as denyPipeWithContext,
+  openEagerPipe as openEagerPipeWithContext,
   setOnPipeRequest as setOnPipeRequestWithContext,
 } from "./pipe-client.js";
 import {
@@ -330,6 +332,8 @@ export interface MTPClientOptions<
   authTimeoutMs?: number;
   /** Require the hybrid PQ authentication proof when the host supports it. */
   requirePq?: boolean;
+  /** Accept peer pipes opened without the request/response handshake. */
+  acceptEagerPipes?: boolean;
   requestTimeoutMs?: number;
   pings?: boolean | { intervalMs?: number };
   wasm?:
@@ -649,6 +653,8 @@ export interface MTPPipeReader {
 export interface MTPPipeRequest {
   pipeId: number;
   description: string;
+  /** The sender opened the stream without waiting; `denyPipe` stops it with `EAGER_PIPE_REJECTED_CODE`. */
+  eager?: boolean;
 }
 
 export interface MTPOutgoingPipeHandle {
@@ -1001,6 +1007,9 @@ function validateOptions(options) {
   ) {
     throw new TypeError("authTimeoutMs must be a positive safe integer");
   }
+  if (options.acceptEagerPipes != null && typeof options.acceptEagerPipes !== "boolean") {
+    throw new TypeError("acceptEagerPipes must be a boolean");
+  }
   if (options.requirePq != null && typeof options.requirePq !== "boolean") {
     throw new TypeError("requirePq must be a boolean");
   }
@@ -1266,6 +1275,7 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
     if (this.#options.descriptor != null) {
       config.description = this.#options.descriptor;
     }
+    config.accept_eager_pipes = this.#options.acceptEagerPipes ?? false;
     return config;
   }
 
@@ -2833,6 +2843,16 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
   async createPipe(description: string): Promise<MTPOutgoingPipeHandle> {
     if (this.#native) return this.#nativePipe("create_pipe", { description });
     return createPipeWithContext(this.#pipeContext(), description);
+  }
+
+  /**
+   * Open a writer at once, skipping the request/response handshake. The peer
+   * must accept eager pipes; otherwise writes reject with `peer-closed` and
+   * `stopCode` set to `EAGER_PIPE_REJECTED_CODE`.
+   */
+  async openEagerPipe(description: string): Promise<MTPPipeWriter> {
+    if (this.#native) throw new Error("eager pipes are not supported by the native bridge");
+    return openEagerPipeWithContext(this.#pipeContext(), description);
   }
 
   /**

@@ -13,7 +13,9 @@ use crate::{
     framing::{RetryClassifier, encode_frame},
 };
 use mtp_codec::{CommunicationValue, DataType, DecodeLimits, TypeMap};
-use mtp_common::{CommunicationError, TransportPhase};
+use mtp_common::{
+    CommunicationError, EAGER_PIPE_PREAMBLE, EAGER_PIPE_REJECTED_CODE, TransportPhase,
+};
 #[cfg(feature = "pipes")]
 use mtp_common::{FirstFrameDisposition, classify_first_frame};
 #[cfg(feature = "pipes")]
@@ -26,7 +28,7 @@ use tokio::time::timeout;
 use web_time::Instant;
 
 #[cfg(feature = "pipes")]
-use crate::pipe::{EAGER_PIPE_REJECTED_CODE, PipeReader, PipeWriter};
+use crate::pipe::{PipeReader, PipeWriter};
 
 #[cfg(feature = "pipes")]
 #[derive(Debug)]
@@ -145,12 +147,6 @@ impl<C: TransportConnection> GenericSender<C> {
         if let Some(error) = self.connection.close_reason() {
             return Err(error);
         }
-        #[cfg(feature = "pipes")]
-        if is_eager_pipe_request(value) {
-            return Err(CommunicationError::ProtocolViolation(
-                "eager PipeRequest must be sent using open_eager_pipe_id".into(),
-            ));
-        }
         if let Some(version) = value.get_str(DataType::Version) {
             tracing::debug!(
                 message_type = ?value.get_type(),
@@ -224,8 +220,10 @@ impl<C: TransportConnection> GenericSender<C> {
 
     /// Open a pipe stream without a prior request/response handshake.
     ///
-    /// The peer must enable [`Policy::accept_eager_pipes`]; otherwise it stops
-    /// the stream and later writes fail. WebTransport reports [`EAGER_PIPE_REJECTED_CODE`].
+    /// The stream starts with [`EAGER_PIPE_PREAMBLE`], which no encoded frame can produce.
+    /// The peer must enable [`Policy::accept_eager_pipes`]; otherwise it stops the stream
+    /// with [`EAGER_PIPE_REJECTED_CODE`], which [`mtp_common::stream_stop_code`] reads from
+    /// later write errors.
     #[cfg(feature = "pipes")]
     pub async fn open_eager_pipe_id(
         &self,
@@ -263,7 +261,7 @@ impl<C: TransportConnection> GenericSender<C> {
         }
 
         let type_map = self.type_map.read().await.clone();
-        let mut request = CommunicationValue::new_with_type_map(
+        let request = CommunicationValue::new_with_type_map(
             mtp_codec::CommunicationType::PipeRequest,
             &type_map,
         )
@@ -272,14 +270,14 @@ impl<C: TransportConnection> GenericSender<C> {
             mtp_codec::DataType::Description,
             mtp_codec::DataValue::Str(description.to_string()),
         );
-        if eager {
-            request = request.add_typed_default(DataType::Accepted, mtp_codec::DataValue::BoolTrue);
-        }
-        let frame = encode_frame(
+        let mut frame = encode_frame(
             &request,
             self.policy.max_message_size,
             self.policy.close_frame_len,
         )?;
+        if eager {
+            frame.splice(0..0, EAGER_PIPE_PREAMBLE.to_be_bytes());
+        }
         let mut stream = self.open().await?;
 
         self.write_frame(&mut stream, &frame).await?;
@@ -347,12 +345,6 @@ impl<C: TransportConnection> GenericSender<C> {
     pub fn close_reason(&self) -> Option<CommunicationError> {
         self.connection.close_reason()
     }
-}
-
-#[cfg(feature = "pipes")]
-fn is_eager_pipe_request(value: &CommunicationValue) -> bool {
-    value.is_type(mtp_codec::CommunicationType::PipeRequest)
-        && value.get_bool(DataType::Accepted) == Some(true)
 }
 
 pub struct GenericReceiver<C: TransportConnection> {
@@ -508,6 +500,8 @@ impl<C: TransportConnection> GenericReceiver<C> {
                     let _permit = permit;
                     let mut stream = stream;
                     let mut frames = 0usize;
+                    #[cfg(feature = "pipes")]
+                    let mut eager = false;
                     'stream: loop {
                         if policy
                             .max_frames_per_stream
@@ -570,6 +564,16 @@ impl<C: TransportConnection> GenericReceiver<C> {
                         let len = u32::from_be_bytes(len);
                         if len == policy.close_frame_len {
                             break;
+                        }
+                        if frames == 0 && len == EAGER_PIPE_PREAMBLE {
+                            #[cfg(feature = "pipes")]
+                            if policy.accept_eager_pipes && !eager {
+                                eager = true;
+                                continue;
+                            }
+                            tracing::debug!("rejected eager pipe stream without opt-in or with a repeated preamble");
+                            let _ = stream.stop(EAGER_PIPE_REJECTED_CODE);
+                            return;
                         }
                         let deadline = Instant::now() + policy.read_timeout;
                         let frame_limit = max_message_size.load(Ordering::Relaxed);
@@ -666,7 +670,6 @@ impl<C: TransportConnection> GenericReceiver<C> {
                                 let is_pipe_request =
                                     message.is_type(mtp_codec::CommunicationType::PipeRequest);
                                 let pipe_id = message.id().and_then(PipeId::new);
-                                let eager = is_eager_pipe_request(&message);
                                 let pipe_is_expected = is_pipe_request
                                     && !eager
                                     && pipe_id.is_some_and(|pipe_id| {
@@ -679,24 +682,18 @@ impl<C: TransportConnection> GenericReceiver<C> {
                                     pipe_id.map(PipeId::get),
                                     pipe_is_expected,
                                     eager,
-                                    policy.accept_eager_pipes,
                                 ) {
                                     Ok(disposition) => disposition,
                                     Err(error) => {
                                         let _ = tx.send(Err(error.clone())).await;
                                         connection.close(
                                             policy.application_close_code,
-                                            b"pipe request missing id",
+                                            b"invalid pipe stream",
                                         );
                                         break;
                                     }
                                 };
 
-                                if disposition == FirstFrameDisposition::RejectEagerPipe {
-                                    tracing::debug!(?pipe_id, "rejected eager pipe stream without opt-in");
-                                    let _ = stream.stop(EAGER_PIPE_REJECTED_CODE);
-                                    return;
-                                }
                                 if let FirstFrameDisposition::Pipe(pipe_id) = disposition {
                                     let Some(pipe_id) = PipeId::new(pipe_id) else {
                                         unreachable!("classified pipe frames have a non-zero ID");

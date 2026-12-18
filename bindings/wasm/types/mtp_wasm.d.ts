@@ -93,6 +93,7 @@ export class ConnectionConfig {
     free(): void;
     [Symbol.dispose](): void;
     constructor(url: string);
+    accept_eager_pipes: boolean;
     set allowed_transports(value: string[]);
     client_id: bigint;
     get description(): string | undefined;
@@ -163,6 +164,10 @@ export class WasmClient {
     disconnect(): void;
     static is_supported(): boolean;
     constructor(on_state_change?: Function | null, on_message?: Function | null, on_error?: Function | null);
+    /**
+     * Open a writer at once; the peer must accept eager pipes.
+     */
+    open_eager_pipe(description: string): Promise<PipeWriter>;
     request(frame: Uint8Array, response_type?: string | null, timeout_ms?: number | null): Promise<any>;
     send(frame: Uint8Array): Promise<void>;
     set_on_pipe_request(callback?: Function | null): void;

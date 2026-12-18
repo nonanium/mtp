@@ -69,7 +69,7 @@ export function setOnPipeRequest(
   }
   context.raw.set_on_pipe_request((event) => {
     context.report({ hint: "info", type: "PipeRequest", data: event, direction: "recv" });
-    handler({ pipeId: event.pipeId, description: event.description });
+    handler({ pipeId: event.pipeId, description: event.description, eager: event.eager === true });
   });
 }
 
@@ -93,6 +93,16 @@ export async function createPipe(
       context.report({ hint: "info", type: "PipeCancelled", data: { pipeId: handle.pipe_id }, direction: "send" });
     },
   };
+}
+
+export async function openEagerPipe(
+  context: PipeClientContext,
+  description: string,
+): Promise<MTPPipeWriter> {
+  if (typeof description !== "string") throw new TypeError("description must be a string");
+  const writer = await context.normalizeError(context.raw.open_eager_pipe(description));
+  context.report({ hint: "info", type: "PipeCreated", data: { pipeId: writer.pipe_id(), eager: true }, direction: "send" });
+  return pipeWriter(writer, context.normalizeError);
 }
 
 export async function acceptPipe(context: PipeClientContext, pipeId: number): Promise<MTPPipeReader> {

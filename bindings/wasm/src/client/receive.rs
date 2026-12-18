@@ -195,6 +195,11 @@ impl WasmClient {
                 if frame_generation.get() != loop_generation {
                     break;
                 }
+                // Nobody can decide on an eager pipe without a handler, so stop it before data piles up.
+                if request.is_eager() && on_pipe_request.borrow().is_none() {
+                    let _ = request.deny().await;
+                    continue;
+                }
                 let obj = js_sys::Object::new();
                 let _ = js_sys::Reflect::set(
                     &obj,
@@ -205,6 +210,11 @@ impl WasmClient {
                     &obj,
                     &"description".into(),
                     &JsValue::from_str(request.description()),
+                );
+                let _ = js_sys::Reflect::set(
+                    &obj,
+                    &"eager".into(),
+                    &JsValue::from_bool(request.is_eager()),
                 );
                 pending_pipes.borrow_mut().insert(request.id(), request);
                 if let Some(callback) = on_pipe_request.borrow().as_ref() {

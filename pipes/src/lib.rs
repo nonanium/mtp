@@ -6,7 +6,7 @@
 #[cfg(target_arch = "wasm32")]
 mod tokio {
     pub use ::tokio::io;
-    pub use tokio_with_wasm::{sync, time};
+    pub use tokio_with_wasm::{spawn, sync, time};
 }
 
 use mtp_core::{PlatformSend, PlatformSync};

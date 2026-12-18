@@ -58,7 +58,9 @@ pub fn encode_frame(
     let bytes = value
         .to_bytes_with_limits(EncodeLimits::for_transport_message_size(max_message_size))
         .map_err(|_| CommunicationError::Encode)?;
-    if bytes.len() as u64 > max_message_size || bytes.len() as u64 >= close_frame_len as u64 {
+    // Keep the length prefix clear of the close sentinel and the eager pipe preamble.
+    let reserved = close_frame_len.min(mtp_common::EAGER_PIPE_PREAMBLE) as u64;
+    if bytes.len() as u64 > max_message_size || bytes.len() as u64 >= reserved {
         return Err(CommunicationError::MessageTooLarge);
     }
     mtp_common::diagnostics::frame(

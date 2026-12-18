@@ -53,9 +53,17 @@ name = "native_adapter_pipes"
 path = "native/generic_pipe.rs"
 
 [[test]]
+name = "eager_pipes"
+path = "native/eager_pipes.rs"
+
+[[test]]
 name = "pipe_handshake_bench"
 path = "native/pipe_handshake_bench.rs"
 
 [[test]]
 name = "webserver_adapter"
 path = "webserver/integration.rs"
+
+[[example]]
+name = "eager_pipe_server"
+path = "examples/eager_pipe_server.rs"

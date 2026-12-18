@@ -23,7 +23,7 @@ pub struct Policy {
     pub write_timeout: Duration,
     pub accept_stream_timeout: Duration,
     pub read_timeout: Duration,
-    /// Maximum time a peer may take to accept or deny a pipe request.
+    /// Maximum time a peer may take to accept or deny a pipe request; undecided eager pipes are stopped after it.
     pub pipe_decision_timeout: Duration,
     /// Maximum time an accepted peer may take to open its pipe stream.
     pub pipe_stream_open_timeout: Duration,

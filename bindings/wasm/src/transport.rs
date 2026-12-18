@@ -112,17 +112,52 @@ fn transport_error(error: JsValue, phase: TransportPhase) -> CommunicationError 
 }
 fn io_error(error: JsValue) -> std::io::Error {
     log_stream_error_code(&error, "stream I/O");
-    let kind = if js_sys::Reflect::get(&error, &"source".into())
+    let stream_error = js_sys::Reflect::get(&error, &"source".into())
         .ok()
         .and_then(|value| value.as_string())
         .as_deref()
-        == Some("stream")
+        == Some("stream");
+    if stream_error
+        && let Some(code) = js_sys::Reflect::get(&error, &"streamErrorCode".into())
+            .ok()
+            .and_then(|value| value.as_f64())
+            .filter(|code| code.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(code))
     {
+        return mtp_common::StreamStopped(code as u32).into();
+    }
+    let kind = if stream_error {
         std::io::ErrorKind::ConnectionReset
     } else {
         std::io::ErrorKind::Other
     };
     std::io::Error::new(kind, format!("{error:?}"))
+}
+/// WebTransport sends only a `WebTransportError`'s `streamErrorCode`; any other reason sends 0.
+fn stream_error(code: u32) -> JsValue {
+    let construct = || -> Result<JsValue, JsValue> {
+        let class = js_sys::Reflect::get(&js_sys::global(), &"WebTransportError".into())?
+            .dyn_into::<js_sys::Function>()?;
+        let init = js_sys::Object::new();
+        js_sys::Reflect::set(
+            &init,
+            &"streamErrorCode".into(),
+            &JsValue::from_f64(code as f64),
+        )?;
+        // Chrome takes one init dictionary; the current spec takes a message, then the dictionary.
+        for arguments in [
+            js_sys::Array::of1(&init),
+            js_sys::Array::of2(&"".into(), &init),
+        ] {
+            if let Ok(error) = js_sys::Reflect::construct(&class, &arguments)
+                && js_sys::Reflect::get(&error, &"streamErrorCode".into())?.as_f64()
+                    == Some(code as f64)
+            {
+                return Ok(error);
+            }
+        }
+        Err(JsValue::NULL)
+    };
+    construct().unwrap_or_else(|_| JsValue::from_f64(code as f64))
 }
 fn stream_handle(stream: &JsValue, property: &str, method: &str) -> Result<JsValue, JsValue> {
     let value = js_sys::Reflect::get(stream, &property.into())?;
@@ -285,7 +320,7 @@ impl TransportSendStream for BrowserSendStream {
         })
     }
     fn reset(&mut self, code: u32) -> Result<(), CommunicationError> {
-        let result = call(&self.writer, "abort", Some(&JsValue::from_f64(code as f64)));
+        let result = call(&self.writer, "abort", Some(&stream_error(code)));
         if let Ok(value) = &result
             && let Some(promise) = value.dyn_ref::<js_sys::Promise>()
         {
@@ -331,11 +366,7 @@ impl TransportRecvStream for BrowserRecvStream {
         Ok((count != 0).then_some(bytes))
     }
     fn stop(self, code: u32) -> Result<(), CommunicationError> {
-        let result = call(
-            &self.reader,
-            "cancel",
-            Some(&JsValue::from_f64(code as f64)),
-        );
+        let result = call(&self.reader, "cancel", Some(&stream_error(code)));
         if let Ok(value) = &result
             && let Some(promise) = value.dyn_ref::<js_sys::Promise>()
         {
@@ -693,6 +724,7 @@ impl WasmTransport {
         let policy = Arc::new(Policy {
             send_mode: SendMode::SingleStreamPerMessage,
             max_message_size: max as u64,
+            accept_eager_pipes: config.accept_eager_pipes,
             ..Policy::default()
         });
 

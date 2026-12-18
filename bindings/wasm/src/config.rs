@@ -11,6 +11,7 @@ pub struct ConnectionConfig {
     pub(crate) max_message_size: u32,
     pub(crate) require_pq: bool,
     pub(crate) description: Option<String>,
+    pub(crate) accept_eager_pipes: bool,
 }
 
 /// Newer API name for the browser connection configuration.
@@ -33,6 +34,7 @@ impl ConnectionConfig {
             max_message_size: 16 * 1024 * 1024,
             require_pq: true,
             description: None,
+            accept_eager_pipes: false,
         }
     }
 
@@ -100,5 +102,16 @@ impl ConnectionConfig {
     #[wasm_bindgen(getter)]
     pub fn description(&self) -> Option<String> {
         self.description.clone()
+    }
+
+    /// Accept peer pipes opened without the request/response handshake.
+    #[wasm_bindgen(setter)]
+    pub fn set_accept_eager_pipes(&mut self, accept: bool) {
+        self.accept_eager_pipes = accept;
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn accept_eager_pipes(&self) -> bool {
+        self.accept_eager_pipes
     }
 }

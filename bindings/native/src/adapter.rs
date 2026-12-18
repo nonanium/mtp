@@ -194,6 +194,19 @@ fn read_error(error: wtransport::error::StreamReadError) -> CommunicationError {
     }
 }
 
+fn write_error(error: std::io::Error) -> std::io::Error {
+    let stopped = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<wtransport::quinn::WriteError>())
+        .and_then(|inner| match inner {
+            wtransport::quinn::WriteError::Stopped(code) => {
+                mtp_common::webtransport_stop_code(code.into_inner())
+            }
+            _ => None,
+        });
+    stopped.map_or(error, |code| mtp_common::StreamStopped(code).into())
+}
+
 impl AsyncWrite for NativeSendStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
@@ -201,21 +214,27 @@ impl AsyncWrite for NativeSendStream {
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         match &mut self.stream {
-            SendStream::WebTransport(stream) => Pin::new(stream).poll_write(cx, buf),
+            SendStream::WebTransport(stream) => {
+                Pin::new(stream).poll_write(cx, buf).map_err(write_error)
+            }
             SendStream::Multiplexed(stream) => Pin::new(stream).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut self.stream {
-            SendStream::WebTransport(stream) => Pin::new(stream).poll_flush(cx),
+            SendStream::WebTransport(stream) => {
+                Pin::new(stream).poll_flush(cx).map_err(write_error)
+            }
             SendStream::Multiplexed(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         match &mut self.stream {
-            SendStream::WebTransport(stream) => Pin::new(stream).poll_shutdown(cx),
+            SendStream::WebTransport(stream) => {
+                Pin::new(stream).poll_shutdown(cx).map_err(write_error)
+            }
             SendStream::Multiplexed(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
@@ -305,7 +324,10 @@ impl TransportRecvStream for NativeRecvStream {
 
     fn stop(self, code: u32) -> Result<(), CommunicationError> {
         match self.stream {
-            RecvStream::WebTransport(stream) => stream.stop(wtransport::VarInt::from_u32(code)),
+            RecvStream::WebTransport(stream) => stream.stop(
+                wtransport::VarInt::try_from_u64(mtp_common::webtransport_http_code(code))
+                    .expect("WebTransport codes fit in a QUIC varint"),
+            ),
             RecvStream::Multiplexed(stream) => return stream.stop(code),
         }
         Ok(())

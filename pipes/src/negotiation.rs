@@ -189,8 +189,30 @@ pub struct PipeRequest<S, R, P> {
     pub(crate) sender: S,
     pub(crate) receiver: R,
     pub(crate) dispatcher: Arc<PipeDispatcher<P>>,
-    /// Stream already opened by an eager sender; accepting skips the handshake.
-    pub(crate) reader: Option<PipeReader<P>>,
+    /// Stream already opened by an eager sender; emptied when the decision times out.
+    pub(crate) eager: Option<EagerSlot<P>>,
+}
+
+type EagerSlot<P> = Arc<StdMutex<Option<PipeReader<P>>>>;
+
+fn take_eager_reader<P>(slot: &EagerSlot<P>) -> Option<PipeReader<P>> {
+    slot.lock().ok()?.take()
+}
+
+/// Stop an eager stream nobody accepted or denied in time, so its buffered bytes are dropped.
+fn expire_undecided_eager_pipe<P>(slot: &EagerSlot<P>, timeout: std::time::Duration)
+where
+    P: mtp_core::TransportRecvStream + 'static,
+{
+    let slot = Arc::downgrade(slot);
+    tokio::spawn(async move {
+        tokio::time::sleep(timeout).await;
+        let reader = slot.upgrade().and_then(|slot| take_eager_reader(&slot));
+        if let Some(reader) = reader {
+            tracing::debug!(pipe_id = ?reader.pipe_id_value(), "stopped undecided eager pipe");
+            let _ = reader.stop(mtp_core::EAGER_PIPE_REJECTED_CODE);
+        }
+    });
 }
 
 struct ExpectedPipeGuard<R, P>
@@ -251,12 +273,14 @@ where
 
     /// Whether the sender opened the stream without waiting for a decision.
     pub fn is_eager(&self) -> bool {
-        self.reader.is_some()
+        self.eager.is_some()
     }
 
-    pub async fn accept(mut self) -> Result<PipeReader<P>, PipeError> {
-        if let Some(reader) = self.reader.take() {
-            return Ok(reader);
+    /// Accept the request. An eager request returns `HandshakeTimeout` once
+    /// `Policy::pipe_decision_timeout` has stopped its stream.
+    pub async fn accept(self) -> Result<PipeReader<P>, PipeError> {
+        if let Some(slot) = &self.eager {
+            return take_eager_reader(slot).ok_or(PipeError::HandshakeTimeout);
         }
         self.receiver
             .expect_pipe_id(self.pipe_id)
@@ -312,10 +336,17 @@ where
         }
     }
 
-    /// Reject the request. An eager stream is dropped, which stops it.
-    pub async fn deny(self) -> Result<(), PipeError> {
-        if self.reader.is_some() {
-            return Ok(());
+    /// Reject the request. An eager stream is stopped with `EAGER_PIPE_REJECTED_CODE`.
+    pub async fn deny(self) -> Result<(), PipeError>
+    where
+        P: mtp_core::TransportRecvStream,
+    {
+        if let Some(slot) = &self.eager {
+            return take_eager_reader(slot).map_or(Ok(()), |reader| {
+                reader
+                    .stop(mtp_core::EAGER_PIPE_REJECTED_CODE)
+                    .map_err(PipeError::from)
+            });
         }
         let response = CommunicationValue::new_with_type_map(
             CommunicationType::PipeResponse,
@@ -544,7 +575,7 @@ pub async fn run_dispatcher<S, R, P>(
 ) where
     S: PipeSender,
     R: PipeReceiver<P>,
-    P: tokio::io::AsyncRead + crate::PlatformSend + Unpin + 'static,
+    P: mtp_core::TransportRecvStream + 'static,
 {
     loop {
         match receiver.receive_pipe_event().await {
@@ -578,7 +609,7 @@ pub async fn run_dispatcher<S, R, P>(
                         sender: sender.clone(),
                         receiver: receiver.clone(),
                         dispatcher: dispatcher.clone(),
-                        reader: None,
+                        eager: None,
                     };
                     let _ = pipe_req_tx.send(request).await;
                     continue;
@@ -648,13 +679,19 @@ pub async fn run_dispatcher<S, R, P>(
                     let _ = reply.send(reader);
                     continue;
                 }
+                let description = reader.description().to_owned();
+                let eager = eager.then(|| {
+                    let slot = Arc::new(StdMutex::new(Some(reader)));
+                    expire_undecided_eager_pipe(&slot, dispatcher.policy.pipe_decision_timeout);
+                    slot
+                });
                 let request = PipeRequest {
                     pipe_id,
-                    description: reader.description().to_owned(),
+                    description,
                     sender: sender.clone(),
                     receiver: receiver.clone(),
                     dispatcher: dispatcher.clone(),
-                    reader: eager.then_some(reader),
+                    eager,
                 };
                 let _ = pipe_req_tx.send(request).await;
             }

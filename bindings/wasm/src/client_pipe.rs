@@ -115,6 +115,22 @@ pub(crate) async fn wasm_create_pipe(
         inner: RefCell::new(Some(inner)),
     })
 }
+pub(crate) async fn wasm_open_eager_pipe(
+    transport: &WasmTransport,
+    description: &str,
+    pending: &PendingPipeCreations,
+) -> Result<PipeWriter, JsValue> {
+    if pending.borrow().is_none() {
+        return Err(js_error("not connected"));
+    }
+    let pipe_id = PipeId::random();
+    let writer = transport
+        .sender
+        .open_eager_pipe_id(pipe_id, description)
+        .await
+        .map_err(crate::error::from_communication_error)?;
+    Ok(PipeWriter::new(writer, pipe_id))
+}
 pub(crate) async fn wasm_accept_pipe(
     pipe_id: u32,
     pending: &PendingPipes,
