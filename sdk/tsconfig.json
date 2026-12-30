@@ -23,6 +23,7 @@
   "include": [
     "src/raw/**/*.ts",
     "src/sdk/**/*.ts",
+    "src/storage/**/*.ts",
     "src/type-map/**/*.ts",
     "src/vite/**/*.ts",
   ],

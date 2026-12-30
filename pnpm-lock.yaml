@@ -17,6 +17,9 @@ importers:
       '@types/node':
         specifier: ^26.0.1
         version: 26.0.1
+      fake-indexeddb:
+        specifier: ^6.2.9
+        version: 6.2.9
       jscpd:
         specifier: 5.0.14
         version: 5.0.14
@@ -284,6 +287,10 @@ packages:
   detect-libc@2.1.2:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
+
+  fake-indexeddb@6.2.9:
+    resolution: {integrity: sha512-riYRHgdGy2MzV5yqahreP5RmPUFNSQqQvJo1NfJri+p3OjBE9x1wF4xx1Ibvr47AZEjHOsBUVSLl5ihaGkmEWg==}
+    engines: {node: '>=18'}
 
   fdir@6.5.0:
     resolution: {integrity: sha512-tIbYtZbucOs0BRGqPJkshJUYdL+SDH7dVM8gjy+ERp3WAUjLEFJE+02kanyHtwjWOnwrKYBiwAmM0p4kLJAnXg==}
@@ -647,6 +654,8 @@ snapshots:
     optional: true
 
   detect-libc@2.1.2: {}
+
+  fake-indexeddb@6.2.9: {}
 
   fdir@6.5.0(picomatch@4.0.4):
     optionalDependencies:

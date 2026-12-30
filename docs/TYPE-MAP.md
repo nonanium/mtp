@@ -124,10 +124,52 @@ export default defineConfig({
 Rust and manual WASM builds can set `MTP_TYPE_MAPS` directly (see [Customizing Type Maps in Downstream Projects](#customizing-type-maps-in-downstream-projects)).
 
 For browser builds, `protocol_version` selects the one application map compiled
-into that WASM client. The Vite-generated `mtp/type-map` module contains the
-reserved MTP names and the application names from that selected version only;
-the selected version must be present in `type_maps`. This keeps its TypeScript
-unions aligned with the client runtime.
+into that WASM client. The Vite-generated `MTPCommunicationType` and `MTPDataType`
+unions contain reserved names and the application names from that version only.
+The selected version must be present in `type_maps`.
+
+### Local storage types
+
+The [offline storage API](./STORAGE.md) uses these names for variables and collections.
+
+Use a wire data name for a record you also send to peers. For records that
+stay on the device, list their names under the optional top-level `local_types`
+key. These names do not need numeric IDs or a protocol version.
+
+```yaml
+protocol_version: "3.0"
+type_maps:
+  "3.0":
+    DataTypes:
+      MessageBody: 32
+local_types:
+  - Draft
+  - Preferences
+```
+
+In this example, `mtp/type-map` exports `MTPStorageType` as
+`MTPDataType | "Draft" | "Preferences"`. `MessageBody` is already included
+through `MTPDataType`. Without `local_types`, the two unions are identical.
+Vite requires unique, non-empty strings distinct from all reserved and
+application wire names across versions.
+
+Local names appear only in the storage type declaration. They do not appear in
+Rust enums, runtime `communicationTypes` or `dataTypes`, or the dictionary
+fingerprint for any version. Changing `local_types` requires no peer update.
+
+Vite aliases the runtime module. To have TypeScript use the generated unions
+instead of the package's `string` fallbacks, run Vite once and map the declaration
+file in your app's `tsconfig.json` (adjust for a custom plugin `outDir`):
+
+```json
+{
+  "compilerOptions": {
+    "paths": {
+      "mtp/type-map": ["./node_modules/.vite/mtp/mtp_type_map.d.ts"]
+    }
+  }
+}
+```
 
 ### Using Generated Enums
 
@@ -144,7 +186,7 @@ For native builds with the `registry` feature, the enums are a **union across
 all versions**; every type name from every version is a variant. The
 version-specific `TypeMap` maps each variant to the correct wire ID for that
 version. For a type absent from a selected version, the lookup returns `None`.
-Browser-generated TypeScript unions intentionally differ: they contain only
+Browser-generated wire type unions intentionally differ: they contain only
 the selected `protocol_version` plus reserved names, matching the WASM client
 compiled by the Vite plugin.
 

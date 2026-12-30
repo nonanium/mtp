@@ -137,6 +137,7 @@ export function parseTypeMapYaml(source: string, filePath: string) {
   const root = document.toJS() as {
     protocol_version?: unknown;
     type_maps?: unknown;
+    local_types?: unknown;
   };
   if (
     root === null ||
@@ -165,6 +166,25 @@ export function parseTypeMapYaml(source: string, filePath: string) {
 
   const reservedCommunicationTypes = new Set(RESERVED_COMMUNICATION_TYPES);
   const reservedDataTypes = new Set(RESERVED_DATA_TYPES);
+  const localTypes = new Set<string>();
+  if (root.local_types !== undefined && !Array.isArray(root.local_types)) {
+    throw new Error(`${filePath}: local_types must be a sequence of names`);
+  }
+  for (const name of root.local_types ?? []) {
+    if (typeof name !== "string" || !name.trim()) {
+      throw new Error(`${filePath}: local_types must contain non-empty strings`);
+    }
+    if (localTypes.has(name)) {
+      throw new Error(`${filePath}: duplicate local type '${name}'`);
+    }
+    if (reservedCommunicationTypes.has(name) || reservedDataTypes.has(name)) {
+      throw new Error(
+        `${filePath}: local type '${name}' uses a reserved type name`,
+      );
+    }
+    localTypes.add(name);
+  }
+
   const communicationTypes = new Set<string>(RESERVED_COMMUNICATION_TYPES);
   const dataTypes = new Set<string>(RESERVED_DATA_TYPES);
   for (const [version, rawMap] of Object.entries(typeMaps)) {
@@ -204,6 +224,11 @@ export function parseTypeMapYaml(source: string, filePath: string) {
       }
       const ids = new Map<number, string>();
       for (const [name, value] of Object.entries(sectionValue ?? {})) {
+        if (localTypes.has(name)) {
+          throw new Error(
+            `${filePath}: local type '${name}' also occurs in ${version}.${section}`,
+          );
+        }
         if (reserved.has(name)) {
           throw new Error(
             `${filePath}: ${version}.${section}.${name} uses a reserved type name`,
@@ -229,6 +254,7 @@ export function parseTypeMapYaml(source: string, filePath: string) {
   return {
     communicationTypes: [...communicationTypes].sort(),
     dataTypes: [...dataTypes].sort(),
+    localTypes: [...localTypes].sort(),
     dictionaryIdentities: Object.fromEntries(Object.entries(typeMaps).map(([version, map]) => [version, dictionaryFingerprint(version, map as { CommunicationTypes?: Record<string, number>; DataTypes?: Record<string, number> })])),
   };
 }
@@ -265,10 +291,20 @@ export function dictionaryFingerprint(version: string, map: { CommunicationTypes
 export function generateTypeMapModule(metadata: {
   communicationTypes: string[];
   dataTypes: string[];
+  localTypes?: string[];
   dictionaryIdentities?: Record<string, string>;
 }) {
   const js = `export const communicationTypes = ${JSON.stringify(metadata.communicationTypes, null, 2)};\nexport const dataTypes = ${JSON.stringify(metadata.dataTypes, null, 2)};\nexport const dictionaryIdentities = ${JSON.stringify(metadata.dictionaryIdentities ?? {}, null, 2)};\n`;
-  const dts = `export type MTPCommunicationType = ${quoteList(metadata.communicationTypes)};\nexport type MTPDataType = ${quoteList(metadata.dataTypes)};\nexport declare const communicationTypes: readonly MTPCommunicationType[];\nexport declare const dataTypes: readonly MTPDataType[];\nexport declare const dictionaryIdentities: Readonly<Record<string, string>>;\n`;
+  const storageType = metadata.localTypes?.length
+    ? `MTPDataType | ${quoteList(metadata.localTypes)}`
+    : "MTPDataType";
+  const dts = `export type MTPCommunicationType = ${quoteList(metadata.communicationTypes)};
+export type MTPDataType = ${quoteList(metadata.dataTypes)};
+export type MTPStorageType = ${storageType};
+export declare const communicationTypes: readonly MTPCommunicationType[];
+export declare const dataTypes: readonly MTPDataType[];
+export declare const dictionaryIdentities: Readonly<Record<string, string>>;
+`;
   return { js, dts };
 }
 

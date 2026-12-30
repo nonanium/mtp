@@ -109,6 +109,7 @@
             pnpm --dir sdk run test:secrets
             pnpm --dir sdk run test:wasm-init
             pnpm --dir sdk run test:types
+            pnpm --dir sdk run test:storage
             pnpm --dir sdk run test:vite
             pnpm --dir sdk run test:boundary
             pnpm --dir sdk pack
