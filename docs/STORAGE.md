@@ -17,15 +17,19 @@ import { MTPDatabase, collection, variable } from "mtp/storage";
 import { z } from "zod";
 
 // local_types: [Draft, DraftCount]
-const drafts = collection("Draft", z.object({ room: z.string(), text: z.string() }), {
-  indexes: { room: draft => draft.room },
-});
+const drafts = collection(
+  "Draft",
+  z.object({ room: z.string(), text: z.string() }),
+  {
+    indexes: { room: (draft) => draft.room },
+  },
+);
 const count = variable("DraftCount", z.number(), { default: 0 });
 const db = new MTPDatabase({ scope: "app:account-42" });
 
-await db.transaction(async tx => {
+await db.transaction(async (tx) => {
   if (!(await tx.get(drafts, "thread:7"))) {
-    await tx.set(count, (await tx.get(count) ?? 0) + 1);
+    await tx.set(count, ((await tx.get(count)) ?? 0) + 1);
   }
   await tx.set(drafts, "thread:7", { room: "work", text: "See you at noon" });
 });
@@ -81,6 +85,65 @@ with an object, use `{ version: 2, migrations: { 2: text => ({ text }) } }`.
 Reads migrate and reindex atomically; failed migrations leave the old value
 intact. Secondary scans on versioned collections check the full collection for
 outdated projections first. Older definitions cannot overwrite newer rows.
+
+## Reactivity
+
+`db.observe` returns an observable for one address or key range. It reads
+nothing until its first subscriber and works with any framework.
+
+```ts
+import { derived } from "mtp/storage";
+
+const total = db.observe(count);
+const draft = db.observe(drafts, "thread:7");
+const threads = db.observe(drafts, { prefix: "thread:" }); // or from, to; omit for all
+const label = derived([total, threads], (n, rows) => `${rows.length} of ${n}`);
+
+const stop = label.subscribe(() => console.log(label.getSnapshot()));
+```
+
+`getSnapshot()` returns `{ status: "loading" }`, `{ status: "ready", value }` or
+`{ status: "error", error }`. Values match `get` and `scan`, including defaults;
+a missing record is ready with `undefined`. The reference stays the same until
+the decoded value changes, so treat values as read-only. Plain data is compared
+by content; other class instances, such as `URL`, compare by identity.
+`derived` combines ready values using a synchronous, pure function. Transaction
+atomicity applies within one store, not across independent stores.
+
+`subscribe` and `getSnapshot` work unbound, for example with React:
+
+```tsx
+function Thread({ id }: { id: string }) {
+  const draft = useMemo(() => db.observe(drafts, id), [id]);
+  const snapshot = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
+  return <p>{snapshot.value?.text}</p>;
+}
+```
+
+Create observables outside render or in `useMemo`. One created inline
+resubscribes and reloads on every render.
+
+- Snapshots from a transaction update together, then each affected observer is
+  notified at most once. Equal values and unrelated writes do not notify.
+  Refreshes can coalesce rapid commits, including local ones.
+- Writes do not wait for observer reads, so a snapshot can briefly trail an
+  awaited `set`. Listeners can call the store.
+- All snapshots of durable and cache data in a store come from one revision, so
+  another tab's transaction never appears half applied. `IndexedDBAdapter`
+  announces revisions and changed addresses, not stored values, over
+  `BroadcastChannel`. A missed message is caught up on the next refresh of such data.
+  Custom adapters without `watch` see outside changes only then.
+- Ephemeral changes stay in their store and appear together with the persistent
+  changes of the same transaction.
+- Schema, migration and decryption errors during decoding affect only their
+  observer. Failed observers retry on the next refresh. Refresh errors never
+  reject writes.
+- When the last subscriber leaves, the store releases its observer and resets
+  its snapshot to `loading`. `close()` freezes existing observers on their last
+  snapshot; starting a new observation after close reports an error.
+
+Index queries (`index`, `equals`) cannot be observed. Observe a key range and
+filter it with `derived`, or use `scan`.
 
 ## Encryption at rest
 

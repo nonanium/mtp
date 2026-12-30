@@ -24,6 +24,12 @@ export interface StorageQuery extends StorageRange {
 export type StorageChange =
   StoredRecord | { type: string; key: string; delete: true };
 
+export interface StorageCommit {
+  // The scope revision this commit produced.
+  revision: number;
+  changes: readonly { type: string; key: string }[];
+}
+
 export interface StorageAdapter {
   // Return one snapshot, ordered by index value then primary key (UTF-16 code units).
   // Intersect all filters on the selected index or primary key; from is inclusive, to exclusive.
@@ -32,12 +38,16 @@ export interface StorageAdapter {
     query: StorageQuery,
   ): Promise<{ revision: number; records: StoredRecord[] }>;
   // Atomically check the scope revision and apply the batch. Empty batches only check.
+  // Applying a nonempty batch advances the revision by exactly one.
   commit(
     scope: string,
     revision: number,
     changes: readonly StorageChange[],
   ): Promise<boolean>;
-  // Remove only cache records in this scope and advance its revision if anything changed.
-  clearCache(scope: string): Promise<void>;
+  // Clear only cache in this scope and advance its revision if changed; return null for no changes or omit unavailable metadata.
+  clearCache(scope: string): Promise<StorageCommit | null | void>;
+  // Report commits made outside this adapter instance, such as in other tabs.
+  // Omit the commit when its changes are unknown. Returns a function that stops reporting.
+  watch?(scope: string, listener: (commit?: StorageCommit) => void): () => void;
   close(): void;
 }

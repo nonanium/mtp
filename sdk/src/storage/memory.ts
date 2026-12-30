@@ -1,6 +1,7 @@
 import type {
   StorageAdapter,
   StorageChange,
+  StorageCommit,
   StorageQuery,
   StoredRecord,
 } from "./adapter.js";
@@ -146,19 +147,21 @@ export class MemoryAdapter implements StorageAdapter {
     return true;
   }
 
-  async clearCache(scope: string): Promise<void> {
+  async clearCache(scope: string): Promise<StorageCommit | null> {
     this.#assertOpen();
     const state = this.#scopes.get(scope);
-    if (!state) return;
-    let cleared = false;
+    if (!state) return null;
+    const changes: StorageCommit["changes"][number][] = [];
 
     for (const [type, table] of state.tables) {
       const size = table.records.size;
       for (const [key, record] of table.records) {
-        if (record.class === "cache") table.records.delete(key);
+        if (record.class === "cache") {
+          table.records.delete(key);
+          changes.push({ type, key });
+        }
       }
       if (table.records.size === size) continue;
-      cleared = true;
 
       if (table.records.size === 0) {
         state.tables.delete(type);
@@ -172,7 +175,7 @@ export class MemoryAdapter implements StorageAdapter {
     }
 
     // Commits based on cleared records must fail their revision check.
-    if (cleared) state.revision++;
+    return changes.length ? { revision: ++state.revision, changes } : null;
   }
 
   close(): void {
