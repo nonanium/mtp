@@ -1,6 +1,7 @@
 import type {
   StorageAdapter,
   StorageChange,
+  StorageCommit,
   StorageQuery,
   StoredRecord,
 } from "./adapter.js";
@@ -27,7 +28,9 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
 
 export class IndexedDBAdapter implements StorageAdapter {
   readonly #name: string;
+  readonly #unwatch = new Set<() => void>();
   #database: Promise<IDBDatabase> | undefined;
+  #channel: BroadcastChannel | undefined;
   #closed = false;
 
   constructor(name = "mtp-sdk") {
@@ -89,7 +92,7 @@ export class IndexedDBAdapter implements StorageAdapter {
   ): Promise<boolean> {
     const batch = structuredClone(changes);
 
-    return this.#transaction(
+    const committed = await this.#transaction(
       batch.length === 0 ? "readonly" : "readwrite",
       async (transaction) => {
         const revisions = transaction.objectStore(REVISIONS);
@@ -124,15 +127,23 @@ export class IndexedDBAdapter implements StorageAdapter {
         ? "strict"
         : "default",
     );
+
+    if (committed && batch.length > 0) {
+      this.#post(scope, {
+        revision: revision + 1,
+        changes: batch.map(({ type, key }) => ({ type, key })),
+      });
+    }
+    return committed;
   }
 
-  async clearCache(scope: string): Promise<void> {
-    await this.#transaction("readwrite", async (transaction) => {
+  async clearCache(scope: string): Promise<StorageCommit | null> {
+    const commit = await this.#transaction("readwrite", async (transaction) => {
       const store = transaction.objectStore(RECORDS);
-      const keys = await result(
+      const keys = (await result(
         store.index(BY_CLASS).getAllKeys([scope, "cache"]),
-      );
-      if (keys.length === 0) return;
+      )) as [scope: string, type: string, key: string][];
+      if (keys.length === 0) return null;
 
       for (const key of keys) store.delete(key);
 
@@ -141,16 +152,88 @@ export class IndexedDBAdapter implements StorageAdapter {
       const current =
         (await result<number | undefined>(revisions.get(scope))) ?? 0;
       revisions.put(current + 1, scope);
+      return {
+        revision: current + 1,
+        changes: keys.map(([, type, key]) => ({ type, key })),
+      };
     });
+
+    if (commit) this.#post(scope, commit);
+    return commit;
+  }
+
+  watch(scope: string, listener: (commit?: StorageCommit) => void): () => void {
+    if (this.#closed) return () => {};
+
+    const onMessage = ({
+      data,
+    }: MessageEvent<{ scope: string } & StorageCommit>) => {
+      if (
+        data?.scope === scope &&
+        Number.isSafeInteger(data.revision) &&
+        data.revision > 0 &&
+        Array.isArray(data.changes) &&
+        data.changes.every(
+          (change) =>
+            typeof change?.type === "string" && typeof change.key === "string",
+        )
+      )
+        listener({ revision: data.revision, changes: data.changes });
+    };
+    // Pages in the back/forward cache can miss messages.
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) listener();
+    };
+
+    let channel: BroadcastChannel | undefined;
+    try {
+      channel = this.#connect();
+    } catch {
+      // Some environments expose the API but disallow opening a channel.
+    }
+    channel?.addEventListener("message", onMessage);
+    globalThis.addEventListener?.("pageshow", onPageShow);
+
+    const unwatch = () => {
+      channel?.removeEventListener("message", onMessage);
+      globalThis.removeEventListener?.("pageshow", onPageShow);
+      this.#unwatch.delete(unwatch);
+      if (!this.#unwatch.size) this.#disconnect();
+    };
+    this.#unwatch.add(unwatch);
+    return unwatch;
   }
 
   close(): void {
     this.#closed = true;
+    for (const unwatch of this.#unwatch) unwatch();
+    this.#disconnect();
     // Operations already waiting for the database start their transactions before this closes it.
     this.#database?.then(
       (database) => database.close(),
       () => {},
     );
+  }
+
+  #connect(): BroadcastChannel | undefined {
+    if (typeof BroadcastChannel === "undefined") return;
+    return (this.#channel ??= new BroadcastChannel(
+      `mtp-storage:${this.#name}`,
+    ));
+  }
+
+  #disconnect(): void {
+    this.#channel?.close();
+    this.#channel = undefined;
+  }
+
+  #post(scope: string, commit: StorageCommit): void {
+    try {
+      this.#connect()?.postMessage({ scope, ...commit });
+    } catch {
+      // The data is already committed, so a failed post must not reject the operation.
+    }
+    if (!this.#unwatch.size) this.#disconnect();
   }
 
   #open(): Promise<IDBDatabase> {

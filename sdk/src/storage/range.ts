@@ -1,11 +1,11 @@
 import type { StorageQuery, StoredRecord } from "./adapter.js";
 
 function sortValue(
-  record: StoredRecord,
+  record: Pick<StoredRecord, "key"> & Partial<Pick<StoredRecord, "indexes">>,
   { index }: StorageQuery,
 ): string | undefined {
   if (index === undefined) return record.key;
-  return Object.hasOwn(record.indexes, index)
+  return record.indexes && Object.hasOwn(record.indexes, index)
     ? record.indexes[index]
     : undefined;
 }
@@ -16,7 +16,11 @@ export function compareStrings(a: string, b: string): number {
 }
 
 /** Whether the record belongs in the query's result. Range fields apply to the index value, or the key without an index. */
-export function matches(record: StoredRecord, query: StorageQuery): boolean {
+export function matches(
+  record: Pick<StoredRecord, "type" | "key"> &
+    Partial<Pick<StoredRecord, "indexes">>,
+  query: StorageQuery,
+): boolean {
   const value = sortValue(record, query);
 
   return (

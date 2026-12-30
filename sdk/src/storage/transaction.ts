@@ -2,6 +2,7 @@ import type { MTPSchemaInput, MTPSchemaOutput } from "../schema.js";
 import type {
   StorageAdapter,
   StorageChange,
+  StorageCommit,
   StorageQuery,
   StoredRecord,
 } from "./adapter.js";
@@ -44,6 +45,17 @@ export class Conflict extends Error {
   }
 }
 
+/** Runs the whole attempt again when another writer got in between. */
+export async function retryConflicts<T>(attempt: () => Promise<T>): Promise<T> {
+  for (let retries = 0; ; retries++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (!(error instanceof Conflict) || retries >= 31) throw error;
+    }
+  }
+}
+
 export class Batch {
   revision?: number;
   readonly changes = new Map<string, StorageChange>();
@@ -73,14 +85,24 @@ export class Batch {
     return [...result.values()].sort((a, b) => compareRecords(a, b, query));
   }
 
-  async commit() {
-    if (this.revision === undefined) return;
+  async check(): Promise<void> {
+    await this.#apply([]);
+  }
+
+  async #apply(changes: StorageChange[]): Promise<void> {
     if (
-      !(await this.adapter.commit(this.scope, this.revision, [
-        ...this.changes.values(),
-      ]))
+      this.revision !== undefined &&
+      !(await this.adapter.commit(this.scope, this.revision, changes))
     )
       throw new Conflict();
+  }
+
+  // Returns nothing when there were no changes to apply.
+  async commit(): Promise<StorageCommit | undefined> {
+    if (this.revision === undefined) return;
+    const changes = [...this.changes.values()];
+    await this.#apply(changes);
+    if (changes.length) return { revision: this.revision + 1, changes };
   }
 }
 
