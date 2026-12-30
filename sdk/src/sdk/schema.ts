@@ -2,12 +2,9 @@ import type { MTPRequestOptions, ParsedFrame, Unsubscribe } from "./client.js";
 import { SubscriptionDispatcher } from "./subscription.js";
 import type { MTPSubscriptionOptions } from "./subscription.js";
 import type { MTPCommunicationType } from "../type-map/index.js";
+import type { MTPSchema, MTPSchemaInput, MTPSchemaOutput } from "../schema.js";
 
-export interface MTPSchema<Input = unknown, Output = Input> {
-  readonly _input: Input;
-  readonly _output: Output;
-  parseAsync(value: unknown): Promise<Output>;
-}
+export type { MTPSchema, MTPSchemaInput, MTPSchemaOutput } from "../schema.js";
 
 export interface MTPSchemaPair<
   Request extends MTPSchema = MTPSchema,
@@ -20,8 +17,6 @@ export interface MTPSchemaPair<
 export type MTPSchemaRegistry = Record<string, MTPSchemaPair>;
 export type MTPNoSchemas = Record<never, never>;
 
-export type MTPSchemaInput<Schema extends MTPSchema> = Schema["_input"];
-export type MTPSchemaOutput<Schema extends MTPSchema> = Schema["_output"];
 export type MTPMessageType<Registry extends MTPSchemaRegistry> =
   keyof Registry & string;
 

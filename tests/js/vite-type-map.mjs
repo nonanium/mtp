@@ -64,6 +64,47 @@ assert.match(generated.dts, /"Message"/);
 assert.match(generated.dts, /"CurrentMessage"/);
 assert.doesNotMatch(generated.dts, /LegacyMessage/);
 assert.doesNotMatch(generated.dts, /LegacyPayload/);
+assert.match(generated.dts, /export type MTPStorageType = MTPDataType;/);
+
+const withLocalTypes = parseTypeMapYaml(
+  `${repeatedNames}local_types: [Preferences, Draft]\n`,
+  "storage.yaml",
+);
+// V1 identities from Rust's TypeMap::fingerprint_hex for both wire maps.
+assert.deepEqual(withLocalTypes.dictionaryIdentities, {
+  "1.0": "0617dadabc62fe57b9d2fe22a7b2f8c2c82b4369f9c761e845f2ddf30a18c7b7",
+  "2.0": "9526d7f1aea3cfc7217368fecf2af2204e1394139be3a65400741742702f9c73",
+});
+assert.deepEqual(
+  withLocalTypes.dictionaryIdentities,
+  selected.dictionaryIdentities,
+);
+
+const storage = generateTypeMapModule(withLocalTypes);
+assert.equal(storage.js, generated.js);
+assert.equal(
+  storage.dts,
+  generated.dts.replace(
+    "export type MTPStorageType = MTPDataType;",
+    'export type MTPStorageType = MTPDataType | "Draft" | "Preferences";',
+  ),
+);
+
+for (const [value, error] of [
+  ["{ Draft: 32 }", /must be a sequence/],
+  ['[" "]', /non-empty strings/],
+  ["[32]", /non-empty strings/],
+  ["[Draft, Draft]", /duplicate local type/],
+  ["[Version]", /reserved type name/],
+  ["[CurrentMessage]", /also occurs in 2\.0\.CommunicationTypes/],
+  ["[LegacyPayload]", /also occurs in 1\.0\.DataTypes/],
+]) {
+  assert.throws(
+    () =>
+      parseTypeMapYaml(`${repeatedNames}local_types: ${value}\n`, "invalid.yaml"),
+    error,
+  );
+}
 
 assert.throws(
   () =>
