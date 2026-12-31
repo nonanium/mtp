@@ -1,6 +1,15 @@
 import type { MTPSchemaOutput } from "../schema.js";
-import type { StorageAdapter, StorageRange } from "./adapter.js";
-import type { Definition, StorageEncryption } from "./definition.js";
+import type {
+  StorageAdapter,
+  StorageCommit,
+  StorageQuery,
+  StorageRange,
+} from "./adapter.js";
+import {
+  CACHE_INDEX,
+  type Definition,
+  type StorageEncryption,
+} from "./definition.js";
 import { IndexedDBAdapter } from "./indexeddb.js";
 import { MemoryAdapter } from "./memory.js";
 import type { StorageObservable } from "./observable.js";
@@ -8,8 +17,10 @@ import { ObserverRegistry } from "./observer-registry.js";
 import {
   Batch,
   operations,
+  RAW_OBSERVE,
   RAW_TRANSACTION,
   retryConflicts,
+  type RawContext,
   type StorageTransaction,
 } from "./transaction.js";
 
@@ -149,15 +160,22 @@ export class MTPDatabase implements StorageTransaction {
 
   /** @internal */
   [RAW_TRANSACTION]<T>(
-    work: (
-      batch: Batch,
-      context: { scope: string; encryption?: StorageEncryption },
-    ) => Promise<T>,
+    work: (batch: Batch, context: RawContext) => Promise<T>,
   ): Promise<T> {
     return this.#transact(({ persistent }) => work(persistent, {
       scope: this.#scope,
       encryption: this.#encryption,
     }));
+  }
+
+  /** @internal The query only selects which changes trigger another read. */
+  [RAW_OBSERVE]<T>(
+    query: StorageQuery,
+    read: (batch: Batch, context: RawContext) => Promise<T>,
+  ): StorageObservable<T> {
+    return this.#observers.observe(true, query, (_, batch) =>
+      read(batch, { scope: this.#scope, encryption: this.#encryption }),
+    );
   }
 
   #transact<T>(work: (batch: { persistent: Batch; tx: StorageTransaction }) => Promise<T>): Promise<T> {
@@ -166,19 +184,34 @@ export class MTPDatabase implements StorageTransaction {
         const batch = this.#begin();
         const result = await work(batch);
         await this.#commit(batch.persistent, batch.ephemeral);
+        // The write is committed, so a failed eviction only waits for the next one.
+        await this.#evict(batch.persistent.limits).catch(() => {});
         return result;
       }),
     );
   }
 
+  async #evict(limits: ReadonlyMap<string, number>): Promise<void> {
+    for (const [type, keep] of limits)
+      await this.#removeCache((adapter) =>
+        adapter.evictCache!(this.#scope, type, CACHE_INDEX, keep),
+      );
+  }
+
+  #removeCache(
+    remove: (adapter: StorageAdapter) => Promise<StorageCommit | null | void>,
+  ): Promise<void> {
+    const apply = async () => {
+      const commit = await remove(this.#adapter);
+      if (commit !== null) this.#observers.report(commit || undefined);
+    };
+    return this.#trackCommit(apply());
+  }
+
   clearCache() {
-    return this.#enqueue(() => {
-      const apply = async () => {
-        const commit = await this.#adapter.clearCache(this.#scope);
-        if (commit !== null) this.#observers.report(commit || undefined);
-      };
-      return this.#trackCommit(apply());
-    });
+    return this.#enqueue(() =>
+      this.#removeCache((adapter) => adapter.clearCache(this.#scope)),
+    );
   }
 
   async close() {

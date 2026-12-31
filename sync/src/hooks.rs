@@ -134,6 +134,42 @@ pub struct Acknowledgement {
     pub revision: Revision,
 }
 
+/// What a client wants to do with a record.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WriteAction {
+    Set(DataValue),
+    Delete,
+}
+
+/// One write a client queued, possibly while it was offline.
+#[derive(Clone, Debug)]
+pub struct WriteRequest {
+    pub scope: String,
+    pub peer: Peer,
+    pub generation: String,
+    /// Identifies the write across retries and connections.
+    pub mutation: String,
+    /// `DataType` name from [`SyncStore::writable`].
+    pub data_type: String,
+    pub key: String,
+    pub action: WriteAction,
+    /// Reject the write as [`WriteOutcome::Conflict`] when the record changed
+    /// after this revision. Without it, the last commit wins.
+    pub base: Option<Revision>,
+    /// Map whose IDs the value uses.
+    pub type_map: TypeMap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The revision that recorded this write, also when it is a retry.
+    Applied(Revision),
+    /// The record changed after [`WriteRequest::base`].
+    Conflict,
+    /// A final refusal with a reason for the client application.
+    Rejected(String),
+}
+
 /// Append a change to the log inside the application's own transaction.
 ///
 /// `Tx` is whatever the application's driver uses, so data and log commit or
@@ -178,6 +214,23 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         acknowledgement: &Acknowledgement,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send;
+
+    /// `DataType` names that clients may write. The default allows none.
+    fn writable(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Validate, authorize and apply a client write in one transaction.
+    ///
+    /// Store [`WriteRequest::mutation`] with the revision in that same
+    /// transaction. When it is already stored, return the stored revision and
+    /// change nothing. An error makes the client retry the same mutation.
+    fn write(
+        &self,
+        _request: WriteRequest,
+    ) -> impl Future<Output = Result<WriteOutcome, Self::Error>> + Send {
+        async { Ok(WriteOutcome::Rejected("read_only".into())) }
+    }
 
     /// Runs after an acknowledgement was stored, for example to prune data that
     /// every replica has. It may repeat, or be skipped by a crash.

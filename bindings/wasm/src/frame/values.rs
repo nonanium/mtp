@@ -252,28 +252,22 @@ pub fn parse_data_value_with_limits(
     version: Option<String>,
 ) -> Result<JsValue, JsValue> {
     let limits = crate::client::decode_limits_from_js(&limits)?;
-    let type_map = match version {
-        Some(version) => mtp_type_map::Version::parse(&version)
-            .map(TypeMap::new)
-            .filter(|map| map.fingerprint().is_some())
-            .ok_or_else(|| js_error("unknown protocol version"))?,
-        None => TypeMap::latest(),
-    };
+    let type_map = dictionary_for_version(version)?;
     parse_data_value_with_decode_limits(value, limits, &type_map)
 }
 
 /// Encode one standalone `DataValue` using the negotiated/current type map.
 #[wasm_bindgen]
 pub fn encode_data_value(value: JsValue) -> Result<Vec<u8>, JsValue> {
-    encode_data_value_with_encode_limits(value, EncodeLimits::default())
+    encode_standalone_value(value, EncodeLimits::default(), &TypeMap::latest())
 }
 
-pub(super) fn encode_data_value_with_encode_limits(
+fn encode_standalone_value(
     value: JsValue,
     limits: EncodeLimits,
+    map: &TypeMap,
 ) -> Result<Vec<u8>, JsValue> {
-    let tm = TypeMap::new(PROTOCOL_VERSION);
-    js_to_data_value_with_limits(&value, &tm, limits)?
+    js_to_data_value_with_limits(&value, map, limits)?
         .to_bytes_with_limits(limits)
         .map_err(|e| js_error(format!("encode data value failed: {e}")))
 }
@@ -281,7 +275,12 @@ pub(super) fn encode_data_value_with_encode_limits(
 /// Encode one standalone `DataValue` using explicit recursion and output
 /// limits. The compatibility entry point above keeps the historical default.
 #[wasm_bindgen]
-pub fn encode_data_value_with_limits(value: JsValue, limits: JsValue) -> Result<Vec<u8>, JsValue> {
+pub fn encode_data_value_with_limits(
+    value: JsValue,
+    limits: JsValue,
+    version: Option<String>,
+) -> Result<Vec<u8>, JsValue> {
     let limits = crate::client::encode_limits_from_js(&limits)?;
-    encode_data_value_with_encode_limits(value, limits)
+    let map = dictionary_for_version(version)?;
+    encode_standalone_value(value, limits, &map)
 }

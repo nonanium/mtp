@@ -48,6 +48,14 @@ export interface StorageAdapter {
   ): Promise<boolean>;
   // Clear only cache in this scope and advance its revision if changed; return null for no changes or omit unavailable metadata.
   clearCache(scope: string): Promise<StorageCommit | null | void>;
+  // Keep only the last `keep` cache records that have the index, in index order. Like clearCache, never remove
+  // other classes and report what changed. Omit it if definitions never set maxRecords.
+  evictCache?(
+    scope: string,
+    type: string,
+    index: string,
+    keep: number,
+  ): Promise<StorageCommit | null>;
   // Report commits made outside this adapter instance, such as in other tabs.
   // Omit the commit when its changes are unknown. Returns a function that stops reporting.
   watch?(scope: string, listener: (commit?: StorageCommit) => void): () => void;

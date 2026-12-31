@@ -1,13 +1,14 @@
 //! Positional arrays carried in the `Content` field of `StorageSync` frames.
 //!
 //! Receivers ignore trailing elements, so later revisions can append fields.
-use crate::hooks::{RecordState, Revision};
+use crate::hooks::{RecordState, Revision, WriteOutcome};
 use mtp_codec::{
     CodecError, CommunicationType, CommunicationValue, DataType, DataValue, EncodeLimits, TypeMap,
 };
 
 pub(crate) const MAX_REVISION: Revision = (1 << 53) - 1;
 const MAX_TYPES: usize = 256;
+const MAX_REASON: usize = 1024;
 
 pub(crate) fn valid_key(key: &str) -> bool {
     key.len() <= 1024 && !key.contains('\0')
@@ -59,7 +60,17 @@ pub(crate) enum Operation {
     Acknowledge {
         revision: Revision,
     },
+    Write(Write),
     Unsubscribe,
+}
+
+pub(crate) struct Write {
+    pub mutation: String,
+    pub data_type: String,
+    pub key: String,
+    /// The serialized value, or nothing to delete the record.
+    pub value: Option<Vec<u8>>,
+    pub base: Option<Revision>,
 }
 
 pub(crate) fn number(value: &DataValue) -> Option<u64> {
@@ -139,6 +150,16 @@ fn operation(name: &str, fields: &[DataValue]) -> Option<Operation> {
         ("acknowledge", [revision, ..]) => Some(Operation::Acknowledge {
             revision: number(revision)?,
         }),
+        ("write", [mutation, data_type, key, value, base, ..]) => Some(Operation::Write(Write {
+            mutation: text(mutation, 64)?,
+            data_type: text(data_type, 256)?,
+            key: key.as_str().filter(|key| valid_key(key))?.to_owned(),
+            value: optional(value, |value| match value {
+                DataValue::Bytes(bytes) => Some(bytes.clone()),
+                _ => None,
+            })?,
+            base: optional(base, number)?,
+        })),
         ("unsubscribe", _) => Some(Operation::Unsubscribe),
         _ => None,
     }
@@ -219,6 +240,18 @@ impl Reply<'_> {
 
     pub(crate) fn acknowledged(self, revision: Revision) -> CommunicationValue {
         self.build("acknowledged", [DataValue::UnsignedNumber(revision.into())])
+    }
+
+    pub(crate) fn written(self, mutation: String, outcome: WriteOutcome) -> CommunicationValue {
+        let result = match outcome {
+            WriteOutcome::Applied(revision) => DataValue::UnsignedNumber(revision.into()),
+            WriteOutcome::Conflict => DataValue::Str("conflict".into()),
+            WriteOutcome::Rejected(mut reason) => {
+                reason.truncate(reason.floor_char_boundary(MAX_REASON));
+                DataValue::Str(reason)
+            }
+        };
+        self.build("written", [DataValue::Str(mutation), result])
     }
 
     pub(crate) fn unsubscribed(self) -> CommunicationValue {

@@ -919,10 +919,11 @@ export function validateMTPDataValue(
 export function encodeMTPDataValue(
   value: MTPDataValueInput,
   limits?: MTPEncodeLimits,
+  version?: string,
 ): Uint8Array {
   const effective = normalizedEncodeLimits(limits);
   validateMTPDataValue(value, effective);
-  const encoded = bindings.encode_data_value_with_limits(value, effective);
+  const encoded = bindings.encode_data_value_with_limits(value, effective, version);
   if (encoded.length > effective.maxOutputSize) {
     throw new RangeError("MTP DataValue encoded output limit exceeded");
   }

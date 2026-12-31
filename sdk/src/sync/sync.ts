@@ -5,10 +5,26 @@ import {
 } from "../sdk/client.js";
 import { encodeMTPDataValue } from "../sdk/codec.js";
 import type { MTPDatabase } from "../storage/database.js";
+import type { MTPSchemaInput } from "../schema.js";
 import type { Definition } from "../storage/definition.js";
-import { isolate } from "../storage/observable.js";
+import { derived } from "../storage/derived.js";
 import {
-  clearState,
+  isolate,
+  type StorageObservable,
+  type StorageSnapshot,
+} from "../storage/observable.js";
+import { RAW_TRANSACTION, type Key } from "../storage/transaction.js";
+import {
+  clientIdentity,
+  nextWrite,
+  observeAddress,
+  observeHead,
+  observeQueue,
+  QueueLock,
+  setError,
+  type QueuedWrite,
+} from "./queue.js";
+import {
   commitState,
   finishSnapshot,
   loadState,
@@ -17,8 +33,23 @@ import {
   type SyncRecord,
   type SyncState,
 } from "./state.js";
+import {
+  confirmWrite,
+  discardWrite,
+  finishWrite,
+  observeRecord,
+  prepareWrite,
+  queueWrite,
+  retryWrite,
+  type RecordState,
+  type WriteInput,
+  type WriteOptions,
+} from "./writes.js";
 
 const CAPABILITY = "sync/1";
+const WRITE_CAPABILITY = "sync-write/1";
+// Writes sent before the server's own changes get a turn.
+const WRITE_BURST = 32;
 const FRAME_TYPE = "StorageSync";
 const MIN_RETRY_MS = 1_000;
 const MAX_RETRY_MS = 60_000;
@@ -33,12 +64,17 @@ const REPLIES = {
   snapshot: "snapshot",
   changes: "changes",
   acknowledge: "acknowledged",
+  write: "written",
 } as const;
+
+const LIVE = { status: "ready", value: true } as const;
+const NOT_LIVE = { status: "ready", value: false } as const;
 
 type SyncRequest = (
   operation: keyof typeof REPLIES,
   fields: MTPDataValueInput[],
-  cursor?: SyncState,
+  // Runs right before sending, and cancels the request by throwing.
+  before?: () => Promise<unknown>,
 ) => Promise<unknown[]>;
 
 export type SyncStatus =
@@ -61,15 +97,47 @@ export interface SyncOptions {
   scope: string;
   /** Cache or durable definitions whose types exist in the type map. */
   definitions: readonly Definition[];
+  /** The definitions among them that this client may write. None by default. */
+  writable?: readonly Definition[];
 }
 
 export interface StorageSync {
+  /**
+   * Shows a value locally and queues it for the server, also while offline.
+   *
+   * Resolves with the write's ID once it is stored on this device. Observe
+   * `writes` for the server's decision.
+   */
+  set<D extends Definition>(
+    definition: D,
+    ...args: [
+      ...Key<D>,
+      value: MTPSchemaInput<D["schema"]>,
+      options?: WriteOptions,
+    ]
+  ): Promise<string>;
+  /** Like `set`, but deletes the record. */
+  delete<D extends Definition>(
+    definition: D,
+    ...args: [...Key<D>, options?: Pick<WriteOptions, "rejectOutdated">]
+  ): Promise<string>;
+  /** Writes that are queued, blocked or rejected, in order. */
+  readonly writes: StorageObservable<QueuedWrite[]>;
+  /** Observes how one record relates to the server. Undefined if nothing is stored. */
+  recordState<D extends Definition>(
+    definition: D,
+    ...key: Key<D>
+  ): StorageObservable<RecordState | undefined>;
+  /** Tries a blocked write again, or queues a rejected one as a new write. */
+  retry(id: string): Promise<void>;
+  /** Drops a queued, blocked or rejected write and its local value. */
+  discard(id: string): Promise<void>;
   readonly status: {
     // Listeners receive no arguments; read getSnapshot() when called.
     readonly subscribe: (listener: () => void) => () => void;
     readonly getSnapshot: () => SyncStatus;
   };
-  /** Stop syncing. Resolves once no more records will be written. */
+  /** Stop syncing. Resolves once no more records will be written. Queued writes stay stored. */
   close(): Promise<void>;
 }
 
@@ -112,7 +180,10 @@ function parseRecords(client: MTPClient<any>, value: unknown): SyncRecord[] {
   });
 }
 
-function validate({ scope, definitions }: SyncOptions): Map<string, Definition> {
+function validate({ scope, definitions, writable = [] }: SyncOptions): {
+  definitions: Map<string, Definition>;
+  writable: Map<string, Definition>;
+} {
   const size = typeof scope === "string" ? new TextEncoder().encode(scope).length : 0;
   if (size < 1 || size > 256 || scope.includes("\0"))
     throw new TypeError("Sync scope must be 1 to 256 bytes without NUL");
@@ -131,7 +202,14 @@ function validate({ scope, definitions }: SyncOptions): Map<string, Definition> 
     }
     result.set(type, definition);
   }
-  return result;
+  for (const definition of writable) {
+    if (result.get(definition.type) !== definition)
+      throw new TypeError(`${definition.type} is writable but not synced`);
+  }
+  return {
+    definitions: result,
+    writable: new Map(writable.map((definition) => [definition.type, definition])),
+  };
 }
 
 class SyncRunner {
@@ -139,6 +217,10 @@ class SyncRunner {
   readonly #database: MTPDatabase;
   readonly #scope: string;
   readonly #definitions: Map<string, Definition>;
+  readonly #writable: Map<string, Definition>;
+  readonly #lock?: QueueLock;
+  // Set when a write may be ready to send.
+  #queued = true;
   // Random, because several views can share one native connection.
   readonly #subscription =
     crypto.getRandomValues(new Uint32Array(1))[0] * 2 ** 20 +
@@ -158,12 +240,21 @@ class SyncRunner {
     client: MTPClient<any>,
     database: MTPDatabase,
     scope: string,
-    definitions: Map<string, Definition>,
+    {
+      definitions,
+      writable,
+    }: { definitions: Map<string, Definition>; writable: Map<string, Definition> },
   ) {
     this.#client = client;
     this.#database = database;
     this.#scope = scope;
     this.#definitions = definitions;
+    this.#writable = writable;
+    this.writes = observeQueue(database, scope, definitions) as StorageObservable<
+      QueuedWrite[]
+    >;
+    if (writable.size)
+      this.#lock = new QueueLock(database, scope, this.#onQueued);
     this.#finished = this.#run();
   }
 
@@ -178,11 +269,87 @@ class SyncRunner {
     getSnapshot: () => this.#status,
   };
 
+  readonly writes: StorageObservable<QueuedWrite[]>;
+
+  readonly #onQueued = () => {
+    this.#queued = true;
+    this.#wake();
+  };
+
+  readonly #live: StorageObservable<boolean> = {
+    subscribe: (listener) => this.status.subscribe(listener),
+    getSnapshot: (): StorageSnapshot<boolean> =>
+      this.#status.state === "live" ? LIVE : NOT_LIVE,
+  };
+
+  set<D extends Definition>(definition: D, ...args: any[]): Promise<string> {
+    const [key, value, options] =
+      definition.kind === "variable" ? ["", ...args] : args;
+    return this.#write(definition, key, { value }, options);
+  }
+
+  delete<D extends Definition>(definition: D, ...args: any[]): Promise<string> {
+    const [key, options] = definition.kind === "variable" ? ["", ...args] : args;
+    return this.#write(definition, key, "delete", options);
+  }
+
+  async #write(
+    definition: Definition,
+    key: unknown,
+    input: WriteInput,
+    options: WriteOptions = {},
+  ): Promise<string> {
+    if (this.#closed || this.#status.state === "ended")
+      throw new Error("Sync has ended");
+    if (this.#writable.get(definition.type) !== definition)
+      throw new TypeError(`${definition.type} is read-only`);
+    if (typeof key !== "string") throw new TypeError("Invalid record key");
+    return queueWrite(
+      this.#client,
+      this.#database,
+      this.#scope,
+      definition,
+      key,
+      structuredClone(input),
+      { ...options },
+    );
+  }
+
+  recordState<D extends Definition>(
+    { type, kind }: D,
+    ...keys: string[]
+  ): StorageObservable<RecordState | undefined> {
+    const key = kind === "variable" ? "" : keys[0];
+    return derived(
+      [
+        observeRecord(this.#database, this.#scope, type, key),
+        observeAddress(this.#database, type, key),
+        this.#live,
+      ],
+      (stored, writes, live) => {
+        if (writes.some(({ state }) => state !== "rejected")) return "pending";
+        if (writes.length) return "rejected";
+        return stored === "synced" && !live ? "cached" : stored;
+      },
+    );
+  }
+
+  retry(id: string): Promise<void> {
+    return retryWrite(this.#database, this.#scope, id);
+  }
+
+  discard(id: string): Promise<void> {
+    return discardWrite(this.#database, this.#scope, id);
+  }
+
   async close(): Promise<void> {
     this.#closed = true;
+    this.#lock?.close();
     this.#pending?.(new Disconnected());
     this.#wake();
     await this.#finished;
+    // Storage runs transactions in order, so this waits for writes being queued.
+    await this.#database[RAW_TRANSACTION](async () => {}).catch(() => {});
   }
 
   #report(status: SyncStatus): void {
@@ -209,6 +376,9 @@ class SyncRunner {
       this.#pending?.(new Disconnected());
       this.#wake();
     });
+    const unobserve = this.#lock
+      ? observeHead(this.#database, this.#scope).subscribe(this.#onQueued)
+      : () => {};
     let retry = MIN_RETRY_MS;
 
     try {
@@ -249,7 +419,47 @@ class SyncRunner {
       this.#report({ state: "ended", reason: "closed" });
     } finally {
       unwatch();
+      unobserve();
+      this.#lock?.close();
     }
+  }
+
+  /** Sends the next queued write and returns whether another one may follow. */
+  async #sendWrite(state: SyncState, send: SyncRequest): Promise<boolean> {
+    return (
+      (await this.#lock!.run(async () => {
+        const row = await nextWrite(this.#database, this.#scope);
+        if (!row) return false;
+        const prepared = await prepareWrite(
+          this.#client,
+          this.#database,
+          this.#writable,
+          row,
+          state.generation,
+        );
+        if ("blocked" in prepared) {
+          await setError(this.#database, row, prepared.blocked);
+          return false;
+        }
+        await setError(this.#database, row);
+
+        const { id, type, key, base } = row.write;
+        const [written, result] = await send(
+          "write",
+          [id, type, key, prepared.value, base],
+          () => confirmWrite(this.#database, row, state, clientIdentity(this.#client)),
+        );
+        if (written !== id) throw new Error("Sync server answered a different write");
+        await finishWrite(
+          this.#database,
+          row,
+          typeof result === "string" ? result : revision(result),
+        );
+        // Fetch the change, so that the server's value replaces the local one.
+        if (typeof result === "number") this.#head = Math.max(this.#head, result);
+        return true;
+      })) ?? false
+    );
   }
 
   /** Subscribes on the current connection and stores changes until something interrupts it. */
@@ -262,25 +472,24 @@ class SyncRunner {
       if (notificationError)
         throw new Error("Sync notification failed", notificationError);
     };
-    const send: SyncRequest = async (operation, fields, cursor) => {
+    const send: SyncRequest = async (operation, fields, before) => {
       check();
-      const cancelled = new Promise<never>((_, reject) => {
-        this.#pending = reject;
-      });
+      // Keep the queue lock until the underlying write request actually settles.
+      const cancelled = operation === "write" ? undefined :
+        new Promise<never>((_, reject) => { this.#pending = reject; });
       const response = this.#client.requestRaw(
         FRAME_TYPE,
         { Content: [operation, this.#subscription, ...fields] },
         {
           responseType: FRAME_TYPE,
-          beforeSend: cursor ? async () => {
-            await commit(cursor, cursor);
+          beforeSend: before ? async () => {
+            await before();
             check();
           } : check,
         },
       );
-      const { data } = await Promise.race([response, cancelled]).finally(() => {
-        this.#pending = undefined;
-      });
+      const { data } = await (cancelled ? Promise.race([response, cancelled]) : response)
+        .finally(() => { this.#pending = undefined; });
       check();
       const content = (data as { Content?: unknown } | null)?.Content;
       if (!Array.isArray(content) || content[1] !== this.#subscription)
@@ -366,7 +575,7 @@ class SyncRunner {
         state.generation,
         state.revision,
         this.#client.maxMessageSize,
-      ], state);
+      ], () => commit(state, state));
       if (typeof generation !== "string" || !generation)
         throw new Error("Sync server sent an invalid generation");
       if (state.generation !== null && state.generation !== generation)
@@ -378,14 +587,25 @@ class SyncRunner {
       // The server repeats the acknowledgement of a cursor it is subscribed with.
       let acknowledged = state.revision ?? 0;
       let poll = state.revision !== null && state.revision > this.#head;
+      const writes =
+        this.#lock && this.#client.capabilities.includes(WRITE_CAPABILITY);
+      this.#queued = true;
       for (;;) {
         check();
         try {
           if (state.revision !== null && state.revision > acknowledged) {
-            const [stored] = await send("acknowledge", [state.revision], state);
+            const [stored] = await send(
+              "acknowledge",
+              [state.revision],
+              () => commit(state, state),
+            );
             if (stored !== state.revision)
               throw new Error("Sync server acknowledged a different revision");
             acknowledged = state.revision;
+          }
+          for (let sent = 0; writes && this.#queued && sent < WRITE_BURST; sent++) {
+            this.#queued = false;
+            if (await this.#sendWrite(state, send)) this.#queued = true;
           }
           if (state.revision === null) {
             this.#report({ state: "syncing" });
@@ -412,6 +632,7 @@ class SyncRunner {
             poll = false;
             continue;
           }
+          if (writes && this.#queued) continue;
         } catch (error) {
           if (!(error instanceof SnapshotRequired)) throw error;
           await commit(state, restart(state));
@@ -419,6 +640,8 @@ class SyncRunner {
           throw new Superseded();
         }
 
+        // Handling a blocked write waits without sending, so look again.
+        check();
         const ready = this.#sleep(POLL_MS);
         this.#report({ state: "live" });
         onLive();
@@ -426,6 +649,7 @@ class SyncRunner {
         check();
         await commit(state, state);
         poll = state.revision >= this.#head;
+        if (writes && poll) this.#queued = true;
       }
     } catch (error) {
       check();
@@ -490,17 +714,5 @@ export function sync(
   database: MTPDatabase,
   options: SyncOptions,
 ): StorageSync {
-  const definitions = validate(options);
-  return new SyncRunner(client, database, options.scope, definitions);
+  return new SyncRunner(client, database, options.scope, validate(options));
 }
-
-/**
- * Removes every record a sync scope delivered, along with its progress.
- *
- * Use it after access was revoked or the identity changed. A sync that is still
- * running starts over with a full snapshot.
- */
-export const clearSync: (
-  database: MTPDatabase,
-  scope: string,
-) => Promise<void> = clearState;

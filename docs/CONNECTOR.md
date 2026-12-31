@@ -137,9 +137,10 @@ answers in the version selection with the names it supports too, or omits the
 field. Peers that predate the field ignore it.
 
 `connection.codec.supports(name)` reports the result on native peers, and
-`client.capabilities` in the SDK. The SDK offers `sync/1` by default. Native
-clients use `ClientConfig::with_capabilities`. Hosts offer `sync/1` when
-[storage sync](SYNC.md) is configured.
+`client.capabilities` in the SDK. The SDK offers `sync/1` and `sync-write/1` by
+default. Native clients use `ClientConfig::with_capabilities`. Hosts offer
+`sync/1` when [storage sync](SYNC.md) is configured, and `sync-write/1` when it
+has writable types.
 
 ## Protocol Ping and Pong
 

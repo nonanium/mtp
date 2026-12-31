@@ -4,7 +4,7 @@ use mtp::codec::DataValue;
 use mtp::sync::{
     Access, Acknowledgement, Change, ChangePage, ChangeRequest, LogBounds, LoggedChange, Peer,
     RecordChange, RecordState, Revision, SnapshotPage, SnapshotRequest, SnapshotState,
-    StoredRecord, SyncStore,
+    StoredRecord, SyncStore, WriteAction, WriteOutcome, WriteRequest,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -16,6 +16,9 @@ const REPLICA_TTL_SECONDS: i64 = 90 * 24 * 60 * 60;
 
 /// The peer column value that grants access to everyone.
 pub(crate) const ANYONE: u64 = 0;
+
+/// Clients may write these types. Everything else stays read-only.
+const WRITABLE: &[&str] = &["ExampleText"];
 
 const SCHEMA: &str = "
     PRAGMA journal_mode = WAL;
@@ -42,6 +45,25 @@ const SCHEMA: &str = "
         type TEXT NOT NULL,
         key TEXT NOT NULL,
         PRIMARY KEY (scope, revision)
+    ) WITHOUT ROWID;
+
+    -- The last change of every record, including deleted ones. Unlike the log,
+    -- it is never compacted, so outdated writes stay detectable.
+    CREATE TABLE IF NOT EXISTS revisions (
+        scope TEXT NOT NULL,
+        type TEXT NOT NULL,
+        key TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        PRIMARY KEY (scope, type, key)
+    ) WITHOUT ROWID;
+
+    -- Applied client writes. A client may retry after any time offline, so a
+    -- deleted entry could let an old write apply again.
+    CREATE TABLE IF NOT EXISTS mutations (
+        scope TEXT NOT NULL,
+        id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        PRIMARY KEY (scope, id)
     ) WITHOUT ROWID;
 
     CREATE TABLE IF NOT EXISTS acknowledgements (
@@ -149,6 +171,31 @@ fn bounds(transaction: &Transaction<'_>, scope: &str) -> rusqlite::Result<LogBou
     Ok(bounds.unwrap_or(LogBounds { oldest: 1, head: 0 }))
 }
 
+fn access(
+    transaction: &Transaction<'_>,
+    peer: &Peer,
+    scope: &str,
+) -> rusqlite::Result<Option<Access>> {
+    // An ID that was never proven must not unlock someone else's grant.
+    let client_id = if peer.authenticated {
+        peer.client_id
+    } else {
+        ANYONE
+    };
+    transaction
+        .query_row(
+            "SELECT generation FROM access WHERE scope = ?1 AND client_id IN (?2, ?3)
+             ORDER BY client_id = ?3 LIMIT 1",
+            params![scope, client_id.to_string(), ANYONE.to_string()],
+            |row| {
+                Ok(Access {
+                    generation: row.get(0)?,
+                })
+            },
+        )
+        .optional()
+}
+
 fn discard_changes(
     transaction: &Transaction<'_>,
     scope: &str,
@@ -225,6 +272,10 @@ impl RecordChange<&Transaction<'_>> for Store {
             "INSERT INTO changes (scope, revision, type, key) VALUES (?1, ?2, ?3, ?4)",
             params![scope, head, data_type, key],
         )?;
+        transaction.execute(
+            "INSERT OR REPLACE INTO revisions (scope, type, key, revision) VALUES (?1, ?2, ?3, ?4)",
+            params![scope, data_type, key, head],
+        )?;
         Ok(head.cast_unsigned())
     }
 }
@@ -233,28 +284,10 @@ impl SyncStore for Store {
     type Error = rusqlite::Error;
 
     async fn authorize(&self, peer: &Peer, scope: &str) -> rusqlite::Result<Option<Access>> {
-        // An ID that was never proven must not unlock someone else's grant.
-        let client_id = if peer.authenticated {
-            peer.client_id
-        } else {
-            ANYONE
-        };
+        let peer = peer.clone();
         let scope = scope.to_owned();
-        self.transaction(move |transaction| {
-            transaction
-                .query_row(
-                    "SELECT generation FROM access WHERE scope = ?1 AND client_id IN (?2, ?3)
-                     ORDER BY client_id = ?3 LIMIT 1",
-                    params![scope, client_id.to_string(), ANYONE.to_string()],
-                    |row| {
-                        Ok(Access {
-                            generation: row.get(0)?,
-                        })
-                    },
-                )
-                .optional()
-        })
-        .await
+        self.transaction(move |transaction| access(transaction, &peer, &scope))
+            .await
     }
 
     async fn bounds(&self, scope: &str) -> rusqlite::Result<LogBounds> {
@@ -346,6 +379,83 @@ impl SyncStore for Store {
                 records,
                 more,
             })
+        })
+        .await
+    }
+
+    fn writable(&self) -> &[&str] {
+        WRITABLE
+    }
+
+    async fn write(&self, request: WriteRequest) -> rusqlite::Result<WriteOutcome> {
+        let store = self.clone();
+        self.transaction(move |transaction| {
+            let WriteRequest {
+                scope,
+                mutation,
+                data_type,
+                key,
+                ..
+            } = request;
+
+            // Access can change between MTP's own check and this transaction.
+            if access(transaction, &request.peer, &scope)?
+                .is_none_or(|access| access.generation != request.generation)
+            {
+                return Ok(WriteOutcome::Rejected("unauthorized".into()));
+            }
+            if !WRITABLE.contains(&data_type.as_str()) {
+                return Ok(WriteOutcome::Rejected("read_only".into()));
+            }
+            let applied = transaction
+                .query_row(
+                    "SELECT revision FROM mutations WHERE scope = ?1 AND id = ?2",
+                    params![scope, mutation],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if let Some(revision) = applied {
+                return Ok(WriteOutcome::Applied(revision.cast_unsigned()));
+            }
+
+            if let Some(base) = request.base {
+                let outdated = transaction
+                    .query_row(
+                        "SELECT 1 FROM revisions
+                         WHERE scope = ?1 AND type = ?2 AND key = ?3 AND revision > ?4",
+                        params![scope, data_type, key, revision(base)],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if outdated {
+                    return Ok(WriteOutcome::Conflict);
+                }
+            }
+            let state = match request.action {
+                WriteAction::Delete => RecordState::Deleted,
+                WriteAction::Set(DataValue::Str(text)) if !text.trim().is_empty() => {
+                    RecordState::Upsert(DataValue::Str(text))
+                }
+                WriteAction::Set(_) => {
+                    return Ok(WriteOutcome::Rejected("text must not be empty".into()));
+                }
+            };
+
+            let revision = store.record_change(
+                transaction,
+                Change {
+                    scope: scope.clone(),
+                    data_type,
+                    key,
+                    state,
+                },
+            )?;
+            transaction.execute(
+                "INSERT INTO mutations (scope, id, revision) VALUES (?1, ?2, ?3)",
+                params![scope, mutation, revision.cast_signed()],
+            )?;
+            Ok(WriteOutcome::Applied(revision))
         })
         .await
     }

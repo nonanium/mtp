@@ -35,7 +35,10 @@ fn version_offer(versions: &[Version]) -> DataValue {
 }
 
 fn capabilities() -> Vec<String> {
-    vec![mtp_codec::capabilities::SYNC.into()]
+    vec![
+        mtp_codec::capabilities::SYNC.into(),
+        mtp_codec::capabilities::SYNC_WRITE.into(),
+    ]
 }
 
 fn select_codec(

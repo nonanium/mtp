@@ -33,7 +33,7 @@ The JavaScript package is `mtp`.
 - `mtp/vite` exports the Vite integration that builds app-specific bindings.
 - `mtp/type-map` exports generated TypeScript type-name unions.
 - `mtp/storage` provides [typed offline storage](./docs/STORAGE.md) without a connection or WASM initialization.
-- `mtp/sync` copies [server-authoritative records](./docs/SYNC.md) into that storage.
+- `mtp/sync` copies [server-authoritative records](./docs/SYNC.md) into that storage and sends queued client writes.
 
 Use the [WASM client guide](./docs/WASM-CLIENT.md) for installation, type-map configuration, credentials, certificate pins, requests, subscriptions, pipes, and protocol pings. Use the SDK methods before raw bindings because the raw API does not provide the wrapper's validation, persistence, timeout, logging, or lifecycle handling.
 

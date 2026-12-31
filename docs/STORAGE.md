@@ -59,7 +59,14 @@ Each store owns its adapter and closes it on `close()`.
 - `class: "durable"` (default): never evicted by the SDK. IndexedDB writes
   request strict durability. Quota errors reject rather than discarding data.
 - `class: "cache"`: `await db.clearCache()` removes only cache rows in this scope.
+  A collection's `maxRecords` evicts the records that were stored longest ago
+  once it holds more. Records stored before the limit existed only count after
+  they are written again.
 - `class: "ephemeral"`: private to one store in memory, never written to disk.
+
+Neither removes durable data or a [pending client write](./SYNC.md#client-writes),
+even if its definition is `cache`. An evicted record reads as missing. Sync does
+not fetch it again until it changes or a new snapshot starts.
 
 Browsers can still clear an origin. For irreplaceable data, request persistent
 storage via `navigator.storage.persist()` where available, check the result

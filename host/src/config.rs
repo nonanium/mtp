@@ -561,8 +561,8 @@ impl HostConfig {
     /// Optional features this host can serve.
     pub(crate) fn capabilities(&self) -> Vec<String> {
         #[cfg(feature = "sync")]
-        if self.sync.is_some() {
-            return vec![mtp_codec::capabilities::SYNC.into()];
+        if let Some(sync) = &self.sync {
+            return sync.capabilities();
         }
         Vec::new()
     }

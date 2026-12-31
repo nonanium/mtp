@@ -178,6 +178,29 @@ export class MemoryAdapter implements StorageAdapter {
     return changes.length ? { revision: ++state.revision, changes } : null;
   }
 
+  async evictCache(
+    scope: string,
+    type: string,
+    index: string,
+    keep: number,
+  ): Promise<StorageCommit | null> {
+    this.#assertOpen();
+    const state = this.#scopes.get(scope);
+    const table = state?.tables.get(type);
+    const cached = (table?.indexes.get(index) ?? []).filter(
+      ({ key }) => table!.records.get(key)!.class === "cache",
+    );
+    const excess = cached.slice(0, Math.max(0, cached.length - keep));
+    if (!state || !table || !excess.length) return null;
+
+    for (const { key } of excess) remove(table, key);
+    if (table.records.size === 0) state.tables.delete(type);
+    return {
+      revision: ++state.revision,
+      changes: excess.map(({ key }) => ({ type, key })),
+    };
+  }
+
   close(): void {
     this.#closed = true;
     this.#scopes.clear();

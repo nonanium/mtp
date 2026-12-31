@@ -11,6 +11,18 @@ import {
   SYNC_INDEX,
   type Batch,
 } from "../storage/transaction.js";
+import {
+  hasUnsettledWrites,
+  notePruned,
+  readServerRecord,
+  refreshRecords,
+  removeServerRecord,
+  saveServerRecord,
+  serverType,
+  settleWrites,
+  unsettledWrites,
+} from "./overlay.js";
+import { readQueue, readState, removeWrite } from "./queue.js";
 
 const STATE_TYPE = "\0sync";
 const CACHE_TYPE = "\0sync-cache";
@@ -42,6 +54,14 @@ export interface SyncRecord {
   change: { value: unknown } | "deleted" | "pruned";
 }
 
+/** Clearing would lose writes that the server has not confirmed. */
+export class PendingWritesError extends Error {
+  constructor(readonly scope: string) {
+    super(`Sync scope ${scope} has writes the server has not confirmed`);
+    this.name = "PendingWritesError";
+  }
+}
+
 /** Another tab or a cleared cache moved the state, so this attempt must start over. */
 export class Superseded extends Error {
   constructor() {
@@ -49,7 +69,7 @@ export class Superseded extends Error {
   }
 }
 
-async function readState(
+export async function readSyncState(
   batch: Batch,
   scope: string,
 ): Promise<SyncState | undefined> {
@@ -104,9 +124,10 @@ export async function loadState(
   const types = [...definitions.keys()].sort();
   for (;;) {
     const state = await database[RAW_TRANSACTION](async (batch) => {
-      const stored = await readState(batch, scope);
+      const stored = await readSyncState(batch, scope);
       if (stored?.clearing) {
-        await clearStep(batch, scope, stored);
+        // Clearing only starts once no write is left or all may be discarded.
+        await clearStep(batch, scope, stored, true);
         return;
       }
       const cache = hasCache(definitions);
@@ -140,7 +161,7 @@ async function assertCurrent(
   expected: SyncState,
 ): Promise<void> {
   if (
-    !equal(await readState(batch, scope), expected) ||
+    !equal(await readSyncState(batch, scope), expected) ||
     (hasCache(definitions) && !await cacheMatches(batch, scope, expected.replica))
   ) throw new Superseded();
 }
@@ -165,54 +186,68 @@ export async function commitState(
     const addresses = new Map(
       records.map(({ type, key }) => [JSON.stringify([type, key]), { type, key }]),
     );
+    const overlays = await hasUnsettledWrites(batch, scope);
     const existing = new Map(
       await Promise.all(
-        [...addresses].map(
-          async ([address, query]) =>
-            [address, (await batch.read(query))[0]] as const,
-        ),
+        [...addresses].map(async ([address, { type, key }]) => {
+          const writes = overlays ? await unsettledWrites(batch, type, key) : [];
+          const record = await readServerRecord(
+            batch,
+            type,
+            key,
+            writes.length > 0,
+          );
+          return [address, { record, writes }] as [
+            string,
+            { record: typeof record; writes: typeof writes },
+          ];
+        }),
       ),
     );
 
     for (const { type, key, change } of records) {
-      const address = JSON.stringify([type, key]);
-      const current = existing.get(address);
+      const target = existing.get(JSON.stringify([type, key]))!;
+      const { record: current, writes } = target;
+      const overlaid = writes.length > 0;
       const definition = definitions.get(type);
       if (!definition) throw new Error(`Unexpected synced type: ${type}`);
       if (definition.kind === "variable" && key !== "")
         throw new Error(`Unexpected key for synced variable: ${type}`);
-      const target = context(owner, definition, key);
-      if (current && current.version > target.version)
+      const address = context(owner, definition, key);
+      if (current && current.version > address.version)
         throw new Error(`Newer storage version for ${type}`);
+      notePruned(batch, writes, change === "pruned" ? marker : undefined);
 
       if (typeof change === "object") {
         const { record } = await encode(
           definition,
-          target,
+          address,
           change.value,
           encryption,
         );
         record.indexes[SYNC_INDEX] = marker;
-        batch.stage(record);
-        existing.set(address, record);
+        if (overlaid) saveServerRecord(batch, record, true);
+        else batch.put(definition, record);
+        target.record = record;
         continue;
       }
 
       // Records without this scope's marker were written locally.
       if (!current?.indexes[SYNC_INDEX]?.startsWith(prefix)) continue;
       if (change === "deleted") {
-        batch.stage({ type, key, delete: true });
-        existing.delete(address);
+        removeServerRecord(batch, type, key, overlaid);
+        target.record = undefined;
       } else {
         const record = {
           ...current,
           indexes: { ...current.indexes, [SYNC_INDEX]: marker },
         };
-        batch.stage(record);
-        existing.set(address, record);
+        saveServerRecord(batch, record, overlaid);
+        target.record = record;
       }
     }
 
+    if (overlays) await settleWrites(batch, scope, next.revision, next.epoch);
     check();
     if (expected !== next) batch.stage(metadata(STATE_TYPE, scope, next));
   });
@@ -226,7 +261,7 @@ async function sweep(
   ranges: readonly { from: string; to: string }[],
 ): Promise<boolean> {
   let left = SWEEP_RECORDS;
-  for (const type of types) {
+  for (const type of types.flatMap((type) => [type, serverType(type)])) {
     for (const range of ranges) {
       const query = { type, index: SYNC_INDEX, ...range };
       const rows = await batch.read(query, left + 1);
@@ -263,7 +298,10 @@ export async function finishSnapshot(
       await assertCurrent(batch, scope, definitions, state);
       // Types no longer synced were not listed, so their records may only be pruned.
       const swept = await sweep(batch, state.types, ranges);
-      if (swept) batch.stage(metadata(STATE_TYPE, scope, next));
+      if (swept) {
+        await settleWrites(batch, scope, next.revision, next.epoch);
+        batch.stage(metadata(STATE_TYPE, scope, next));
+      }
       check();
       return swept;
     });
@@ -271,19 +309,35 @@ export async function finishSnapshot(
   return next;
 }
 
+/** Removes part of a scope and returns whether nothing is left. */
 async function clearStep(
   batch: Batch,
   scope: string,
   state: SyncState,
+  discardWrites: boolean,
 ): Promise<boolean> {
-  const swept = await sweep(batch, state.owned, [
-    { from: `${scope}\0`, to: `${scope}\x01` },
-  ]);
+  if (!discardWrites) {
+    for (const undecided of ["pending", "rejected"] as const)
+      if ((await readState(batch, scope, undecided, 1)).length)
+        throw new PendingWritesError(scope);
+  }
+
+  // Without writes, every remaining record of the scope carries its marker.
+  const writes = await readQueue(batch, scope, SWEEP_RECORDS);
+  for (const row of writes) removeWrite(batch, row);
+  await refreshRecords(batch, writes);
+
+  const swept =
+    // A limited read cannot be combined with the changes staged above.
+    writes.length === 0 &&
+    (await sweep(batch, state.owned, [
+      { from: `${scope}\0`, to: `${scope}\x01` },
+    ]));
   if (swept) {
     batch.stage({ type: STATE_TYPE, key: scope, delete: true });
     batch.stage({ type: CACHE_TYPE, key: scope, delete: true });
   } else if (!state.clearing) {
-    // Do not start a new copy until all of the old one is gone.
+    // Do not start a new copy or accept writes until all of the old one is gone.
     batch.stage(metadata(STATE_TYPE, scope, {
       ...state,
       revision: null,
@@ -298,19 +352,37 @@ async function clearStep(
  * Removes every record a sync scope delivered, along with its progress.
  *
  * Use it after access was revoked or the identity changed. A sync that is still
- * running starts over with a full snapshot.
+ * running starts over with a full snapshot. Rejects with `PendingWritesError`
+ * while writes are queued or rejected, unless `discardWrites` is set.
  */
-export async function clearState(
+export async function clearSync(
   database: MTPDatabase,
   scope: string,
+  { discardWrites = false }: { discardWrites?: boolean } = {},
 ): Promise<void> {
   let replica: string | undefined;
   for (;;) {
-    replica = await database[RAW_TRANSACTION](async (batch) => {
-      const state = await readState(batch, scope);
-      if (!state || (replica !== undefined && state.replica !== replica)) return;
-      if (!await clearStep(batch, scope, state)) return state.replica;
-    });
-    if (replica === undefined) return;
+    const { cleared, current } = await database[RAW_TRANSACTION](
+      async (batch) => {
+        const state = await readSyncState(batch, scope);
+        if (replica !== undefined && state?.replica !== replica)
+          return { cleared: true, current: state?.replica };
+        const target = state ?? {
+          replica: crypto.randomUUID(),
+          generation: null,
+          types: [],
+          owned: [],
+          epoch: crypto.randomUUID(),
+          revision: null,
+          snapshot: null,
+        };
+        return {
+          cleared: await clearStep(batch, scope, target, discardWrites || target.clearing === true),
+          current: target.replica,
+        };
+      },
+    );
+    if (cleared) return;
+    replica = current;
   }
 }

@@ -1,8 +1,8 @@
 # Storage sync
 
 Storage sync copies server-authoritative records from a Rust application into
-[offline storage](./STORAGE.md). It is read-only for clients: `set` and `delete`
-on a synced definition stay local.
+[offline storage](./STORAGE.md). Clients can only read by default. An application
+can allow [client writes](#client-writes) per `DataType`, including while offline.
 
 The application owns its tables, SQL and migrations. MTP owns the protocol and
 depends on no database driver. The
@@ -35,6 +35,8 @@ become visible in order: concurrent writers of one scope must serialize.
 | `snapshot` | Current records after a position, ordered by type and key. |
 | `acknowledge` | Durably store what a replica has. |
 | `acknowledged` | Optional callback afterwards, for example to prune or compact. |
+| `writable` | Optional list of `DataType` names that clients may write. Empty by default. |
+| `write` | Validate, authorize and apply one client write. Required for `writable` types. |
 
 `changes` and `snapshot` must each use one read transaction. MTP checks ordering,
 gaps and sizes, and reports a broken contract as a retryable failure.
@@ -75,6 +77,32 @@ true.
 plus a reset counter. A different generation ends the subscription instead of
 mixing two identities. Change it as well after restoring a database backup,
 because reused revisions cannot be detected.
+
+### Accepting writes
+
+`write` decides about every client write. Do all of this in one transaction:
+
+1. Check that the peer may write. MTP checks `authorize` and the generation
+   first, but access can change before your transaction starts.
+2. Look up `request.mutation` in the scope. If it is stored, return
+   `Applied` with the revision stored next to it and change nothing.
+3. If `request.base` is set and the record changed after that revision, return
+   `Conflict`. Keep the last revision per record for this, including deleted
+   ones, because the log can be compacted.
+4. Validate the value. Return `Rejected` with a reason to refuse it for good.
+5. Apply the change with `record_change` and store the mutation ID with its
+   revision. Return `Applied`.
+
+An `Err` means that the outcome is unknown. The client sends the same mutation
+again. MTP notifies the scope's subscribers after `Applied`.
+
+A retry can arrive after any time offline. **Deleting a stored mutation ID lets
+that write apply a second time**, so keep them. Look them up by scope and ID, not
+by client ID, because a client can register again.
+
+Without `base`, the server decides by commit order: the last write to commit
+wins. The [reference application](../tests/fixtures/example/storage-sync/src/store.rs)
+shows a complete hook.
 
 ### Deleted and pruned
 
@@ -132,7 +160,7 @@ migrations, indexes and encryption at rest.
 | `ended` | Access was refused, the identity changed, or `close()` was called. |
 
 After `unauthorized` or `identity_changed`, stored records remain. Remove them
-with `clearSync(db, scope)`. Await `close()` before closing the database.
+with `clearSync(db, scope)`, see [Logout](#logout-and-identity-changes). Await `close()` before closing the database.
 
 - Definitions must be `cache` or `durable` and use a name from the type map.
   Names from `local_types` and ephemeral definitions are rejected.
@@ -146,8 +174,9 @@ with `clearSync(db, scope)`. Await `close()` before closing the database.
   stored identity or ownership of durable records. Use the same definition set
   in all tabs sharing a database and sync scope. Records of a type that is no
   longer listed stay until `clearSync`.
-- Records written locally are overwritten by a synced record with the same
-  address, but never deleted by sync.
+- `db.set` and `db.delete` on a synced definition stay local. Such records are
+  overwritten by a synced record with the same address, but never deleted by sync.
+  Do not use these methods on an address with an unsettled `room.set` or `room.delete`.
 - A fallback snapshot is applied page by page. Records deleted meanwhile
   disappear when it completes.
 - Several tabs can sync the same scope into one database.
@@ -155,10 +184,134 @@ with `clearSync(db, scope)`. Await `close()` before closing the database.
 Progress is stored by scope and type name. Changing numeric IDs, the protocol
 version or the dictionary fingerprint keeps synced data.
 
+## Client writes
+
+```ts
+const room = sync(client, db, {
+  scope: "room:7",
+  definitions: [messages, settings],
+  writable: [messages],
+});
+
+await room.set(messages, "m1", { text: "Hello" });
+await room.delete(messages, "m0", { rejectOutdated: true });
+
+room.writes.subscribe(() => {
+  for (const write of room.writes.getSnapshot().value ?? [])
+    if (write.state === "rejected") showError(write.error, write.value);
+});
+```
+
+`set` and `delete` show the change in all normal reads and observers and queue it
+in the same storage transaction. They resolve once the write is stored on this
+device, also while offline. Definitions outside `writable` throw.
+
+Writes of a scope are sent one at a time in the order they were made, by one tab
+at a time. They need the [Web Locks API](https://developer.mozilla.org/docs/Web/API/Web_Locks_API)
+and a server that offers `sync-write/1`. Until then they stay queued. A write
+keeps its ID for every attempt, so a lost response cannot apply it twice.
+
+`room.recordState(messages, "m1")` observes one record:
+
+| State | Meaning |
+| --- | --- |
+| `cached` | The copy may be outdated, or was only written locally. |
+| `pending` | A write is shown that the server has not settled. |
+| `synced` | The copy is current. |
+| `rejected` | A write was rejected and waits for your decision. |
+
+`undefined` means that nothing is stored. `room.writes` lists the writes in order:
+
+| State | Meaning |
+| --- | --- |
+| `pending` | Waiting to be sent or confirmed. |
+| `blocked` | It cannot be sent. Later writes of the scope wait behind it. |
+| `rejected` | The server refused it, and the record shows the server's value again. |
+
+Blocked and rejected writes have an `error` and stay stored, also across
+restarts, until you call `room.retry(id)` or `room.discard(id)`. Retrying a
+rejected write queues it as a new one at the end. Discarding a write that was
+already sent does not undo it: if it reached the server, sync delivers it.
+
+A rejection's `error` is the reason from your hook, `conflict`, or one of
+`read_only`, `invalid_value` and `too_large`. A write is blocked when:
+
+- the type map no longer has a name it uses, or a migration fails
+- its definition is no longer in `writable`
+- `identity_changed`: it was queued for another account
+- `type_map_changed`: it is serialized and an ID in the type map changed
+- `too_large`: it exceeds the client's `maxMessageSize`
+
+Values are stored by name, so adding types or changing IDs does not affect
+them. Blocked writes are checked again on each connection, so a fixed build sends
+them without a retry.
+
+- `rejectOutdated` refuses the write if the record changed on the server after
+  the state this device had. Several queued writes to one record do not conflict
+  with each other. Otherwise the last commit wins.
+- `serialized` sends a `Uint8Array` that already is a serialized `DataValue`,
+  such as a signed value, byte for byte.
+
+### Custom senders
+
+Use an outbox for messages that MTP must not encode itself, such as sealed
+relays. It stores the exact bytes and sends them unchanged on every attempt, so
+a signature is never made again.
+
+```ts
+import { outbox } from "mtp/sync";
+
+const relays = outbox(client, db, {
+  name: "relays",
+  async send({ bytes }) {
+    const { type } = await client.requestPrepared(bytes);
+    if (type === "ErrorInvalidData") return { rejected: type };
+    if (type !== "Success") throw new Error(`Unknown outcome: ${type}`);
+  },
+});
+await relays.add(preparedFrame, { metadata: { chat: 7 } });
+```
+
+Return `rejected` only if the server definitely did not apply the message. Throw
+if the outcome is unknown. The receiver must recognize repeated messages, for
+example by the message ID inside the signed content. `requestPrepared` replaces
+only the outer request ID.
+
+Messages of one outbox are sent in order, by one tab at a time. Use one name per
+independent order. `messages`, `retry` and `discard` work like those for writes.
+An additive type map change keeps messages valid. Any other change blocks them
+as `type_map_changed`, because the bytes cannot be encoded again. Retry with a
+compatible connection, or discard the message. Set `encrypted` to encrypt stored
+messages with the database's encryption provider.
+
+### Logout and identity changes
+
+Use one database scope per account. Closing keeps everything stored, so the same
+account continues where it stopped. Nothing is deleted without a decision:
+
+```ts
+await room.close();
+await relays.close();
+const unsent = await pendingWrites(db); // every scope and outbox
+await db.clearCache(); // cache records only, never pending writes
+await clearSync(db, "room:7"); // rejects with PendingWritesError if writes remain
+await clearSync(db, "room:7", { discardWrites: true });
+await db.close();
+```
+
+`clearSync` removes the scope's durable records too, so call it only if they may
+be lost. It leaves outboxes alone. Discard their messages one by one.
+
+A write is only sent under the access generation it was made for. Before the
+first sync there is no generation yet, so the client ID is compared when
+available. The first send binds the write to its access generation. Retry does
+not move a queued operation to a different account.
+
 ## Protocol
 
 Sync requires the `sync/1` [capability](./CONNECTOR.md#capabilities). Peers
-without it connect as before and never receive a sync frame.
+without it connect as before and never receive a sync frame. Hosts with writable
+types also offer `sync-write/1`, which allows the `write` request.
 
 All frames use the reserved `StorageSync` communication type. Their `Content` is
 an array that starts with an operation and a subscription number chosen by the
@@ -170,6 +323,7 @@ client. Receivers ignore trailing elements.
 | `snapshot` | base revision or null, last type or null, last key or null |
 | `changes` | revision to continue after |
 | `acknowledge` | committed revision |
+| `write` | mutation ID, type, key, value as bytes or null to delete, base revision or null |
 | `unsubscribe` | |
 
 | Server message | Fields |
@@ -178,6 +332,7 @@ client. Receivers ignore trailing elements.
 | `snapshot` | base revision, whether it is complete, records |
 | `changes` | requested revision, last included revision, head, records |
 | `acknowledged` | revision |
+| `written` | mutation ID, and the revision that applied it or the reason for rejecting it |
 | `unsubscribed` | |
 | `unavailable` | reason |
 | `changed` (notification) | head |
@@ -197,6 +352,9 @@ until the client has asked for changes. For each page, the client commits record
 and cursor in one storage transaction. It acknowledges afterwards. A subscription
 with a stored cursor repeats its acknowledgement, which covers a crash in
 between.
+
+A client keeps showing an applied write until its cursor reaches the write's
+revision. By then the server's own value has replaced it.
 
 A snapshot's first page fixes its base revision. Later pages may show newer
 records. The client then applies every change after the base, so the result is

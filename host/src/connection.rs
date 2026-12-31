@@ -155,20 +155,24 @@ impl<S: MtpSenderLike + 'static, R, P> MTPConnection<S, R, P> {
         let (client_id, authenticated) = (0, false);
         let sender = self.sender.clone();
 
-        self.sync_session = Some(service.open(
-            mtp_sync::Peer {
-                client_id,
-                authenticated,
-                description: self.description.clone(),
-                remote_addr: self.remote_addr,
-            },
-            self.codec.type_map().clone(),
-            config.policy.max_message_size,
-            Box::new(move |message| {
-                let sender = sender.clone();
-                Box::pin(async move { sender.send_message(&message).await })
-            }),
-        ));
+        self.sync_session = Some(
+            service
+                .open(
+                    mtp_sync::Peer {
+                        client_id,
+                        authenticated,
+                        description: self.description.clone(),
+                        remote_addr: self.remote_addr,
+                    },
+                    self.codec.type_map().clone(),
+                    config.policy.max_message_size,
+                    Box::new(move |message| {
+                        let sender = sender.clone();
+                        Box::pin(async move { sender.send_message(&message).await })
+                    }),
+                )
+                .with_writes(self.codec.supports(mtp_codec::capabilities::SYNC_WRITE)),
+        );
     }
 }
 

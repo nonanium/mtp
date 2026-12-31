@@ -7,6 +7,9 @@ use crate::{CommunicationValue, DataType, DataValue};
 /// Storage sync over the reserved `StorageSync` communication type.
 pub const SYNC: &str = "sync/1";
 
+/// Client writes within a storage sync subscription.
+pub const SYNC_WRITE: &str = "sync-write/1";
+
 const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_LENGTH: usize = 64;
 

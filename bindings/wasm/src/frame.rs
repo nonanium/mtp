@@ -68,6 +68,11 @@ export interface CompiledDictionaryIdentity {
   version: string;
   fingerprint: string;
 }
+
+export interface CompiledDictionaryTypes {
+  communication: Record<string, number>;
+  data: Record<string, number>;
+}
 "#;
 
 /// Identity of the dictionary used by the standalone frame encoder/decoder.
@@ -85,6 +90,38 @@ pub fn compiled_dictionary_identity() -> Result<JsValue, JsValue> {
     )?;
     set_prop(&result, "fingerprint", &JsValue::from_str(&fingerprint))?;
     Ok(result.into())
+}
+
+/// Every type name of the compiled dictionary with its wire ID.
+#[wasm_bindgen(unchecked_return_type = "CompiledDictionaryTypes")]
+pub fn compiled_dictionary_types(version: Option<String>) -> Result<JsValue, JsValue> {
+    let map = dictionary_for_version(version)?;
+    let communication = js_sys::Object::new();
+    let data = js_sys::Object::new();
+    for ty in map.all_comm_types() {
+        if let Some(id) = ty.try_to_id(&map) {
+            set_prop(&communication, ty.name(), &JsValue::from(id.0))?;
+        }
+    }
+    for ty in map.all_data_types() {
+        if let Some(id) = ty.try_to_id(&map) {
+            set_prop(&data, ty.name(), &JsValue::from(id.0))?;
+        }
+    }
+    let result = js_sys::Object::new();
+    set_prop(&result, "communication", &communication)?;
+    set_prop(&result, "data", &data)?;
+    Ok(result.into())
+}
+
+fn dictionary_for_version(version: Option<String>) -> Result<TypeMap, JsValue> {
+    match version {
+        Some(version) => mtp_type_map::Version::parse(&version)
+            .map(TypeMap::new)
+            .filter(|map| map.fingerprint().is_some())
+            .ok_or_else(|| js_error("unknown protocol version")),
+        None => Ok(TypeMap::latest()),
+    }
 }
 
 const MAX_SAFE_INT: f64 = 9007199254740991.0; // 2^53 - 1

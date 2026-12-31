@@ -1,6 +1,6 @@
 use crate::hooks::{Change, Peer, RecordChange, RecordState, SyncStore};
 use crate::session::{Session, SyncSender, SyncService, SyncSession, Watcher};
-use mtp_codec::{CodecError, DataType, EncodeLimits, TypeMap};
+use mtp_codec::{CodecError, DataType, EncodeLimits, TypeMap, capabilities};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -11,7 +11,7 @@ pub struct SyncLimits {
     pub max_subscriptions: usize,
     pub page_records: usize,
     pub page_bytes: usize,
-    /// Largest encoded value `record` accepts.
+    /// Largest encoded value `record` and client writes accept.
     pub max_record_bytes: usize,
     /// How often idle subscriptions are authorized again and checked for
     /// changes that were committed without a `notify`.
@@ -69,6 +69,13 @@ impl<S> Inner<S> {
             if scoped.is_empty() {
                 watchers.remove(scope);
             }
+        }
+    }
+
+    pub(crate) fn notify(&self, scope: &str) {
+        let watchers = self.watchers.lock().unwrap_or_else(PoisonError::into_inner);
+        for ((_, subscription), watcher) in watchers.get(scope).into_iter().flatten() {
+            watcher.wake(*subscription);
         }
     }
 }
@@ -140,18 +147,19 @@ impl<S: SyncStore> SyncServer<S> {
     ///
     /// Each one is authorized again before it learns about new changes.
     pub fn notify(&self, scope: &str) {
-        let watchers = self
-            .inner
-            .watchers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for ((_, subscription), watcher) in watchers.get(scope).into_iter().flatten() {
-            watcher.wake(*subscription);
-        }
+        self.inner.notify(scope);
     }
 }
 
 impl<S: SyncStore> SyncService for SyncServer<S> {
+    fn capabilities(&self) -> Vec<String> {
+        let mut names = vec![capabilities::SYNC.to_owned()];
+        if !self.inner.store.writable().is_empty() {
+            names.push(capabilities::SYNC_WRITE.to_owned());
+        }
+        names
+    }
+
     fn open(
         &self,
         peer: Peer,

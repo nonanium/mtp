@@ -19,7 +19,7 @@ import {
 interface Observer {
   readonly persistent: boolean;
   readonly query: StorageQuery;
-  readonly read: (tx: StorageTransaction) => Promise<unknown>;
+  readonly read: (tx: StorageTransaction, batch: Batch) => Promise<unknown>;
   readonly notify: () => void;
   snapshot: StorageSnapshot<unknown>;
   // The revision that last made it stale, if known.
@@ -80,7 +80,7 @@ export class ObserverRegistry {
   observe<T>(
     persistent: boolean,
     query: StorageQuery,
-    read: (tx: StorageTransaction) => Promise<T>,
+    read: (tx: StorageTransaction, batch: Batch) => Promise<T>,
   ): StorageObservable<T> {
     let observer: Observer | undefined;
     const subscribers = new Subscribers(
@@ -272,7 +272,7 @@ export class ObserverRegistry {
     const load = async (observer: Observer) => {
       results.set(observer, observer.snapshot);
       try {
-        const value = await observer.read(tx);
+        const value = await observer.read(tx, persistent);
         if (!this.#active.has(observer)) return;
         const { snapshot } = observer;
         results.set(

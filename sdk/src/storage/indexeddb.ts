@@ -19,6 +19,8 @@ interface Row {
   entries: string[][];
 }
 
+type RecordKey = [scope: string, type: string, key: string];
+
 function result<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
@@ -140,12 +142,42 @@ export class IndexedDBAdapter implements StorageAdapter {
     return committed;
   }
 
-  async clearCache(scope: string): Promise<StorageCommit | null> {
+  clearCache(scope: string): Promise<StorageCommit | null> {
+    return this.#removeCache(
+      scope,
+      async (store) =>
+        (await result(
+          store.index(BY_CLASS).getAllKeys([scope, "cache"]),
+        )) as RecordKey[],
+    );
+  }
+
+  evictCache(
+    scope: string,
+    type: string,
+    index: string,
+    keep: number,
+  ): Promise<StorageCommit | null> {
+    return this.#removeCache(scope, async (store) => {
+      const range = IDBKeyRange.bound([scope, type, index], [scope, type, index, []]);
+      const excess = (await result(store.index(BY_INDEX).count(range))) - keep;
+      if (excess <= 0) return [];
+      const rows: Row[] = await result(
+        store.index(BY_INDEX).getAll(range, excess),
+      );
+      return rows
+        .filter(({ record }) => record.class === "cache")
+        .map(({ record }) => [scope, type, record.key]);
+    });
+  }
+
+  async #removeCache(
+    scope: string,
+    select: (store: IDBObjectStore) => Promise<RecordKey[]>,
+  ): Promise<StorageCommit | null> {
     const commit = await this.#transaction("readwrite", async (transaction) => {
       const store = transaction.objectStore(RECORDS);
-      const keys = (await result(
-        store.index(BY_CLASS).getAllKeys([scope, "cache"]),
-      )) as [scope: string, type: string, key: string][];
+      const keys = await select(store);
       if (keys.length === 0) return null;
 
       for (const key of keys) store.delete(key);

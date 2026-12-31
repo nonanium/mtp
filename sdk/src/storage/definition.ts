@@ -37,7 +37,24 @@ export type Definition<S extends MTPSchema = MTPSchema<any, any>> =
     schema: S;
     kind: "variable" | "collection";
     indexes?: Indexes<S>;
+    // Oldest records beyond this number are evicted. Cache collections only.
+    maxRecords?: number;
   };
+
+/** Orders the cache records of a type by when they were stored. */
+export const CACHE_INDEX = "\0cache";
+/** Marks records that show a client write the server has not settled yet. */
+export const PENDING_INDEX = "\0pending";
+
+/** Protects a record from eviction for as long as it shows a pending write. */
+export function pin(record: StoredRecord): StoredRecord {
+  const { [CACHE_INDEX]: _, ...indexes } = record.indexes;
+  return {
+    ...record,
+    class: "durable",
+    indexes: { ...indexes, [PENDING_INDEX]: "" },
+  };
+}
 
 export function variable<T extends MTPStorageType, S extends MTPSchema>(
   type: T,
@@ -50,8 +67,18 @@ export function variable<T extends MTPStorageType, S extends MTPSchema>(
 export function collection<T extends MTPStorageType, S extends MTPSchema>(
   type: T,
   schema: S,
-  options: Options<NoInfer<S>> & { indexes?: Indexes<NoInfer<S>> } = {},
+  options: Options<NoInfer<S>> & {
+    indexes?: Indexes<NoInfer<S>>;
+    maxRecords?: number;
+  } = {},
 ) {
+  const { maxRecords } = options;
+  if (maxRecords !== undefined) {
+    if (options.class !== "cache")
+      throw new TypeError("Only cache collections can limit their records");
+    if (!Number.isSafeInteger(maxRecords) || maxRecords < 1)
+      throw new RangeError("Invalid cache limit");
+  }
   return { ...options, type, schema, kind: "collection" } as const;
 }
 
@@ -85,6 +112,8 @@ export async function encode(
       throw new TypeError(`Invalid index: ${name}`);
     indexes[name] = index;
   }
+  if (definition.class === "cache")
+    indexes[CACHE_INDEX] = String(Date.now()).padStart(16, "0");
   const encrypted = definition.encrypted ?? false;
   if (encrypted && !encryption)
     throw new Error(`Missing encryption provider for ${type}`);
@@ -102,38 +131,63 @@ export async function encode(
   return { record, output };
 }
 
+/** Returns the stored input without migrating it. */
+export async function decrypt(
+  scope: string,
+  { type, key, version, encrypted, value }: StoredRecord,
+  encryption?: StorageEncryption,
+): Promise<unknown> {
+  if (encrypted && !encryption)
+    throw new Error(`Missing encryption provider for ${type}`);
+  const input = structuredClone(value);
+  return encrypted
+    ? encryption!.decrypt(input, { scope, type, key, version })
+    : input;
+}
+
+/** Brings the input of an older record to the definition's version. */
+export async function migrate(
+  { type, version = 1, migrations }: Definition,
+  from: number,
+  input: unknown,
+): Promise<unknown> {
+  if (from > version) throw new Error(`Newer storage version for ${type}`);
+  for (let next = from + 1; next <= version; next++) {
+    const step = migrations?.[next];
+    if (!step)
+      throw new Error(`Missing migration for ${type} to version ${next}`);
+    input = await step(input);
+  }
+  return input;
+}
+
 export async function decode(
   definition: Definition,
   address: StorageContext,
   record: StoredRecord,
   encryption?: StorageEncryption,
 ) {
-  const { type, version } = address;
+  const { scope, type, version } = address;
   if (record.version > version)
     throw new Error(`Newer storage version for ${type}`);
-  if (record.encrypted && !encryption)
-    throw new Error(`Missing encryption provider for ${type}`);
-  let input = structuredClone(record.value);
-  if (record.encrypted)
-    input = await encryption!.decrypt(input, {
-      ...address,
-      version: record.version,
-    });
+  const input = await decrypt(scope, record, encryption);
   if (record.version === version) {
     if (record.encrypted !== (definition.encrypted ?? false))
       throw new Error(`Encryption mismatch for ${type}`);
     return { output: await definition.schema.parseAsync(input) };
   }
-  for (let next = record.version + 1; next <= version; next++) {
-    const migrate = definition.migrations?.[next];
-    if (!migrate)
-      throw new Error(`Missing migration for ${type} to version ${next}`);
-    input = await migrate(input);
-  }
-  const migrated = await encode(definition, address, input, encryption);
+  const migrated = await encode(
+    definition,
+    address,
+    await migrate(definition, record.version, input),
+    encryption,
+  );
   for (const [index, value] of Object.entries(record.indexes)) {
     // Reserved entries belong to the SDK, not to the old projections.
-    if (index.startsWith("\0")) migrated.record.indexes[index] = value;
+    if (index.startsWith("\0") && index !== CACHE_INDEX)
+      migrated.record.indexes[index] = value;
   }
+  if (Object.hasOwn(record.indexes, PENDING_INDEX))
+    migrated.record = pin(migrated.record);
   return migrated;
 }

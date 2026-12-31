@@ -1,10 +1,10 @@
 use crate::hooks::{
     Access, Acknowledgement, ChangeRequest, LogBounds, Peer, RecordState, Revision,
-    SnapshotRequest, SnapshotState, SyncStore,
+    SnapshotRequest, SnapshotState, SyncStore, WriteAction, WriteOutcome, WriteRequest,
 };
 use crate::server::Inner;
-use crate::wire::{self, Code, MAX_REVISION, Operation, Reply, Subscribe};
-use mtp_codec::{CommunicationValue, DataType, DataValue, TypeMap};
+use crate::wire::{self, Code, MAX_REVISION, Operation, Reply, Subscribe, Write};
+use mtp_codec::{CommunicationValue, DataType, DataValue, DecodeLimits, TypeMap};
 use mtp_common::CommunicationError;
 use std::collections::{BTreeSet, HashMap};
 use std::pin::Pin;
@@ -28,6 +28,11 @@ pub type SyncSender = Box<
 
 /// The driver-independent side of a sync server that a host connects peers to.
 pub trait SyncService: Send + Sync {
+    /// Optional features to offer connecting peers.
+    fn capabilities(&self) -> Vec<String> {
+        vec![mtp_codec::capabilities::SYNC.into()]
+    }
+
     fn open(
         &self,
         peer: Peer,
@@ -39,11 +44,18 @@ pub trait SyncService: Send + Sync {
 
 /// One connection's sync state. Dropping it ends every subscription.
 pub struct SyncSession {
+    write_enabled: bool,
     frames: mpsc::Sender<Request>,
     task: tokio::task::AbortHandle,
 }
 
 impl SyncSession {
+    /// Allow writes only if the connection negotiated the write capability.
+    pub fn with_writes(mut self, enabled: bool) -> Self {
+        self.write_enabled = enabled;
+        self
+    }
+
     /// Queue a received `StorageSync` frame without blocking the receive loop.
     ///
     /// A full queue drops the frame, and the peer retries after its timeout.
@@ -51,6 +63,10 @@ impl SyncSession {
         let Some(request) = frame.id() else { return };
         let Some((id, operation)) = wire::parse(&frame) else {
             return;
+        };
+        let operation = match operation {
+            Some(Operation::Write(_)) if !self.write_enabled => None,
+            other => other,
         };
         if self.frames.try_send((request, id, operation)).is_err() {
             tracing::debug!("dropping a sync frame: the session queue is full or closed");
@@ -200,6 +216,7 @@ impl<S: SyncStore> Session<S> {
             subscriptions: HashMap::new(),
         };
         SyncSession {
+            write_enabled: false,
             frames,
             task: tokio::spawn(session.run(receiver)).abort_handle(),
         }
@@ -295,6 +312,12 @@ impl<S: SyncStore> Session<S> {
                     acknowledged = Some(stored);
                     reply().acknowledged(revision)
                 })
+            }
+            Some(Operation::Write(write)) => {
+                let mutation = write.mutation.clone();
+                self.write(id, write)
+                    .await
+                    .map(|outcome| reply().written(mutation, outcome))
             }
         };
 
@@ -667,5 +690,54 @@ impl<S: SyncStore> Session<S> {
         self.authorize(&subscription.scope, &subscription.generation)
             .await?;
         Ok(acknowledgement)
+    }
+
+    async fn write(&self, id: u64, write: Write) -> Result<WriteOutcome, Failure> {
+        let subscription = self.subscription(id)?;
+        self.authorize(&subscription.scope, &subscription.generation)
+            .await?;
+
+        let store = &self.inner.store;
+        let rejected = |reason: &str| Ok(WriteOutcome::Rejected(reason.into()));
+        if !subscription.types.contains(&write.data_type)
+            || !store.writable().contains(&write.data_type.as_str())
+        {
+            return rejected("read_only");
+        }
+        let action = match write.value {
+            None => WriteAction::Delete,
+            Some(bytes) if bytes.len() > self.inner.limits.max_record_bytes => {
+                return rejected("too_large");
+            }
+            Some(bytes) => {
+                let limits = DecodeLimits::for_transport_message_size(bytes.len() as u64 + 4);
+                match DataValue::try_from_bytes_with_limits(&bytes, limits) {
+                    Ok(value) => WriteAction::Set(value),
+                    Err(_) => return rejected("invalid_value"),
+                }
+            }
+        };
+
+        let outcome = store
+            .write(WriteRequest {
+                scope: subscription.scope.clone(),
+                peer: self.peer.clone(),
+                generation: subscription.generation.clone(),
+                mutation: write.mutation,
+                data_type: write.data_type,
+                key: write.key,
+                action,
+                base: write.base,
+                type_map: self.type_map.clone(),
+            })
+            .await
+            .map_err(retryable)?;
+        if let WriteOutcome::Applied(revision) = outcome {
+            if revision == 0 || revision > MAX_REVISION {
+                return Err(corrupt("invalid write revision"));
+            }
+            self.inner.notify(&subscription.scope);
+        }
+        Ok(outcome)
     }
 }

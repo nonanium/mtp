@@ -16,7 +16,7 @@ import {
 } from "./definition.js";
 import { compareRecords, matches } from "./range.js";
 
-type Key<D extends Definition> = D["kind"] extends "collection"
+export type Key<D extends Definition> = D["kind"] extends "collection"
   ? [key: string]
   : D["kind"] extends "variable"
     ? []
@@ -59,6 +59,8 @@ export async function retryConflicts<T>(attempt: () => Promise<T>): Promise<T> {
 export class Batch {
   revision?: number;
   readonly changes = new Map<string, StorageChange>();
+  // Cache limits of the types written, to enforce after the commit.
+  readonly limits = new Map<string, number>();
 
   constructor(
     private readonly adapter: StorageAdapter,
@@ -67,6 +69,16 @@ export class Batch {
 
   stage(change: StorageChange) {
     this.changes.set(JSON.stringify([change.type, change.key]), change);
+  }
+
+  /** Stages a record under its definition's cache limit. */
+  put({ type, maxRecords }: Definition, record: StoredRecord) {
+    if (maxRecords !== undefined) {
+      if (!this.adapter.evictCache)
+        throw new Error("The storage adapter does not support cache limits");
+      this.limits.set(type, maxRecords);
+    }
+    this.stage(record);
   }
 
   // A limit applies before staged changes, so do not combine it with changes to the same rows.
@@ -116,6 +128,13 @@ export const SYNC_INDEX = "\0sync";
 
 /** Opens a transaction on raw persistent records for `mtp/sync`. */
 export const RAW_TRANSACTION = Symbol("raw transaction");
+/** Observes raw persistent records for `mtp/sync`. */
+export const RAW_OBSERVE = Symbol("raw observe");
+
+export interface RawContext {
+  scope: string;
+  encryption?: StorageEncryption;
+}
 
 export function operations(
   scope: string,
@@ -161,7 +180,7 @@ export function operations(
       const target = batch(d);
       const { record } = await encode(d, address, args.at(-1), encryption);
       await writable(target, address, record.encrypted);
-      target.stage(record);
+      target.put(d, record);
     },
     async delete(d, ...keys) {
       const key = d.kind === "variable" ? "" : keys[0]!;
