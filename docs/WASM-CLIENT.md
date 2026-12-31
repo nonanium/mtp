@@ -27,6 +27,7 @@ import { mtp } from "mtp/vite";
 - `mtp/raw` exports the generated `wasm-bindgen` module and raw classes/functions.
 - `mtp/vite` exports the Vite plugin that builds app-specific WASM bindings from your `type-maps.yaml`.
 - `mtp/type-map` exports generated TypeScript unions for communication and data type names.
+- `mtp/storage` and `mtp/sync` provide [offline storage](STORAGE.md) and [storage sync](SYNC.md).
 
 ## Vite Type-Map Workflow
 
@@ -401,6 +402,8 @@ await client.connect();
 - `connect()` opens a connection. If credentials include a `clientId` and `hostPublicKey` is available, it uses authenticated login; otherwise it uses unauthenticated connect.
 - `register()` performs authenticated registration and persists the assigned client ID when storage is configured.
 - `disconnect()` stops protocol pings and closes the underlying transport session.
+- `onConnectionChange(listener)` reports connects and disconnects. It returns a function that stops reporting.
+- `capabilities` lists the optional features both peers support.
 
 For certificate pinning, pass WebTransport certificate hashes:
 

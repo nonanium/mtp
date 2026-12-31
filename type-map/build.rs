@@ -35,6 +35,9 @@ struct ReservedManifest {
 struct ManifestEntry {
     name: String,
     id: u16,
+    /// Capability-gated entries stay out of the fingerprint so older peers keep connecting.
+    #[serde(default)]
+    negotiated: bool,
 }
 
 fn reserved_manifest() -> &'static ReservedManifest {
@@ -404,7 +407,8 @@ fn generate_protocol_version(out: &mut String, config: &Config) {
 // V1 dictionary bytes: domain, length-prefixed version, then communication and
 // data sections. Each section has a u32 count followed by name-sorted entries
 // containing a u32 UTF-8 byte length, name bytes and a u16 ID. Integers are BE.
-// Include every reserved entry even if an optional API is disabled in this build.
+// Include every reserved entry even if an optional API is disabled in this build,
+// except negotiated entries, which peers only use after agreeing on a capability.
 fn dictionary_bytes(version: &str, config: &TypeMapConfig) -> Vec<u8> {
     fn string(out: &mut Vec<u8>, value: &str) {
         out.extend_from_slice(
@@ -422,6 +426,7 @@ fn dictionary_bytes(version: &str, config: &TypeMapConfig) -> Vec<u8> {
     ] {
         let mut entries: BTreeMap<&str, u16> = reserved
             .iter()
+            .filter(|entry| !entry.negotiated)
             .map(|entry| (entry.name.as_str(), entry.id))
             .collect();
         entries.extend(application.iter().map(|(name, id)| (name.as_str(), *id)));

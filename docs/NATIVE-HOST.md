@@ -34,6 +34,8 @@ let config = HostConfig::new(ip, port, certificate, private_key)
 | `guest_id_generator`   | Async callback returning `Option<u64>` | Custom guest ID assignment. The default generates random IDs. |
 | `complete_register`    | Async callback returning `u64` | Stores the public bundle and returns its assigned client ID. |
 
+`with_sync` serves [storage sync](SYNC.md) and requires the `sync` feature.
+
 ### AuthenticationPolicy
 
 `ForceAuthentication` requires every client to complete the login or registration handshake. `AllowAuthentication` accepts both authenticated and unauthenticated connections; unauthenticated clients receive an ID and `AuthState::Unauthenticated`. `Unauthenticated` rejects authentication attempts and is the default.

@@ -27,7 +27,8 @@
     { "name": "PipeRequest", "id": 23 },
     { "name": "PipeResponse", "id": 24 },
     { "name": "PipeAbort", "id": 25 },
-    { "name": "Relay", "id": 26 }
+    { "name": "Relay", "id": 26 },
+    { "name": "StorageSync", "id": 27, "negotiated": true }
   ],
   "data": [
     { "name": "Version", "id": 0 },
@@ -53,6 +54,7 @@
     { "name": "Metadata", "id": 24 },
     { "name": "RelayVersion", "id": 25 },
     { "name": "ProtectedVersion", "id": 26 },
-    { "name": "DictionaryFingerprint", "id": 27 }
+    { "name": "DictionaryFingerprint", "id": 27 },
+    { "name": "PeerCapabilities", "id": 28, "negotiated": true }
   ]
 }

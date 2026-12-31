@@ -239,7 +239,8 @@ impl Identities {
         }
         let mut config = ClientConfig::new(&options.url)
             .with_client_id(identity.client_id.unwrap_or(0))
-            .with_allowed_transports(allowed_transports(options)?);
+            .with_allowed_transports(allowed_transports(options)?)
+            .with_capabilities([mtp_codec::capabilities::SYNC.to_string()]);
         if let Some(description) = &options.descriptor {
             config = config.with_description(description);
         }

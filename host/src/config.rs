@@ -10,8 +10,10 @@ use std::collections::VecDeque;
 use std::collections::{BinaryHeap, HashMap};
 #[cfg(feature = "crypto")]
 use std::pin::Pin;
+#[cfg(any(feature = "crypto", feature = "sync"))]
+use std::sync::Arc;
 #[cfg(feature = "crypto")]
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 #[cfg(feature = "crypto")]
 use std::time::{Duration as StdDuration, Instant};
 #[cfg(feature = "crypto")]
@@ -432,6 +434,8 @@ pub struct HostConfig {
     pub max_pending_connections: usize,
     /// Maximum authentication handshakes admitted at once.
     pub max_pending_authentications: usize,
+    #[cfg(feature = "sync")]
+    pub(crate) sync: Option<Arc<dyn mtp_sync::SyncService>>,
 
     #[cfg(feature = "crypto")]
     pub authentication_policy: AuthenticationPolicy,
@@ -474,6 +478,8 @@ impl HostConfig {
             max_transport_handshakes: 64,
             max_pending_connections: 64,
             max_pending_authentications: 64,
+            #[cfg(feature = "sync")]
+            sync: None,
             #[cfg(feature = "crypto")]
             authentication_policy: AuthenticationPolicy::Unauthenticated,
             #[cfg(feature = "crypto")]
@@ -540,6 +546,25 @@ impl HostConfig {
     pub fn with_max_pending_authentications(mut self, limit: usize) -> Self {
         self.max_pending_authentications = limit;
         self
+    }
+
+    /// Serve storage sync to every client that supports it.
+    ///
+    /// Sync frames are handled inside `MTPConnection::receive`, so keep calling
+    /// it for as long as the connection is open.
+    #[cfg(feature = "sync")]
+    pub fn with_sync(mut self, sync: impl mtp_sync::SyncService + 'static) -> Self {
+        self.sync = Some(Arc::new(sync));
+        self
+    }
+
+    /// Optional features this host can serve.
+    pub(crate) fn capabilities(&self) -> Vec<String> {
+        #[cfg(feature = "sync")]
+        if self.sync.is_some() {
+            return vec![mtp_codec::capabilities::SYNC.into()];
+        }
+        Vec::new()
     }
 
     #[cfg(feature = "crypto")]

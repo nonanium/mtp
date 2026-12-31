@@ -23,6 +23,7 @@ pub fn bootstrap_type_map() -> TypeMap {
 pub struct VersionedCodec {
     registry: Registry,
     type_map: TypeMap,
+    capabilities: Vec<String>,
 }
 
 impl VersionedCodec {
@@ -31,13 +32,37 @@ impl VersionedCodec {
             .latest()
             .cloned()
             .unwrap_or_else(|| TypeMap::new(PROTOCOL_VERSION));
-        Self { registry, type_map }
+        Self {
+            registry,
+            type_map,
+            capabilities: Vec::new(),
+        }
     }
 
     /// Create a codec bound to a negotiated protocol version.
     pub fn for_version(registry: Registry, version: Version) -> Option<Self> {
         let type_map = registry.get(&version)?.clone();
-        Some(Self { registry, type_map })
+        Some(Self {
+            registry,
+            type_map,
+            capabilities: Vec::new(),
+        })
+    }
+
+    /// Record the optional features both peers agreed on.
+    pub fn with_capabilities(mut self, capabilities: Vec<String>) -> Self {
+        self.capabilities = capabilities;
+        self
+    }
+
+    /// Return the optional features both peers agreed on.
+    pub fn capabilities(&self) -> &[String] {
+        &self.capabilities
+    }
+
+    /// Report whether both peers agreed on an optional feature.
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|name| name == capability)
     }
 
     /// Return the type map used by this codec.

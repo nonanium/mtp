@@ -57,6 +57,10 @@ impl Drop for Subscription {
 }
 
 impl Session {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub fn connection(&self) -> &MTPConnection {
         &self.connection
     }
@@ -148,7 +152,7 @@ impl Session {
         let id = self.next_subscription_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel(capacity.max(1));
         let mut subscribers = self.subscribers.lock().await;
-        if !self.closed.load(Ordering::Acquire) {
+        if !self.is_closed() {
             subscribers.insert(id, sender);
         }
         Subscription {
@@ -253,7 +257,7 @@ impl ConnectionRegistry {
                     "connection {name:?} already has a different configuration"
                 )));
             }
-            if !session.closed.load(Ordering::Acquire) {
+            if !session.is_closed() {
                 return Ok(session.clone());
             }
             let session = session.clone();
@@ -276,7 +280,7 @@ impl ConnectionRegistry {
             .lock()
             .await
             .get(name)
-            .filter(|(_, session)| !session.closed.load(Ordering::Acquire))
+            .filter(|(_, session)| !session.is_closed())
             .map(|(_, session)| session.clone())
     }
 

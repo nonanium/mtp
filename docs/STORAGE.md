@@ -1,7 +1,7 @@
 # Offline storage
 
-`mtp/storage` runs independently of the client. It makes no requests, opens no
-pipes and does not sync. Store metadata here, not large files. The SDK manages
+`mtp/storage` runs independently of the client. It makes no requests and opens no
+pipes. To fill it from a server, add [storage sync](./SYNC.md). Store metadata here, not large files. The SDK manages
 its own IndexedDB database (`mtp-sdk` by default); no Rust database is involved.
 
 ## Define data once

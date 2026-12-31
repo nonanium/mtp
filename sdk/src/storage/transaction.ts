@@ -69,8 +69,13 @@ export class Batch {
     this.changes.set(JSON.stringify([change.type, change.key]), change);
   }
 
-  async read(query: StorageQuery) {
-    const { revision, records } = await this.adapter.read(this.scope, query);
+  // A limit applies before staged changes, so do not combine it with changes to the same rows.
+  async read(query: StorageQuery, limit?: number) {
+    const { revision, records } = await this.adapter.read(
+      this.scope,
+      query,
+      limit,
+    );
     this.revision ??= revision;
     if (this.revision !== revision) throw new Conflict();
     if (!this.changes.size) return records;
@@ -105,6 +110,12 @@ export class Batch {
     if (changes.length) return { revision: this.revision + 1, changes };
   }
 }
+
+/** Index that marks synced records with their sync scope and snapshot. */
+export const SYNC_INDEX = "\0sync";
+
+/** Opens a transaction on raw persistent records for `mtp/sync`. */
+export const RAW_TRANSACTION = Symbol("raw transaction");
 
 export function operations(
   scope: string,

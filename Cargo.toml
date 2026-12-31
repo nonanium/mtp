@@ -10,6 +10,7 @@ members = [
     "bindings/native",
     "bindings/h3",
     "bindings/wasm",
+    "sync",
     "host",
     "client",
     "plugins/tauri",
@@ -19,6 +20,7 @@ members = [
     "tests/fixtures/example/client",
     "tests/fixtures/example/keygen",
     "tests/fixtures/example/server",
+    "tests/fixtures/example/storage-sync",
 ]
 # `wasm` is a wasm32-only crate: it relies on web-sys unstable APIs
 # (`--cfg=web_sys_unstable_apis`, set in bindings/wasm/.cargo/config.toml) and the
@@ -38,6 +40,7 @@ default-members = [
     "codec",
     "bindings/native",
     "bindings/h3",
+    "sync",
     "host",
     "client",
     "files",
@@ -59,6 +62,7 @@ mtp-codec = { version = "0.4.0", path = "codec" }
 mtp-crypto = { version = "0.4.0", path = "crypto" }
 mtp-native = { version = "0.4.0", path = "bindings/native" }
 mtp-h3 = { version = "0.4.0", path = "bindings/h3" }
+mtp-sync = { version = "0.4.0", path = "sync" }
 mtp-host = { version = "0.4.0", path = "host" }
 mtp-client = { version = "0.4.0", path = "client" }
 mtp-files = { version = "0.4.0", path = "files" }
@@ -90,6 +94,7 @@ mtp-crypto = { workspace = true, optional = true, features = [
     "serde",
     "mlkem-tls",
 ] }
+mtp-sync = { workspace = true, optional = true }
 mtp-host = { workspace = true, optional = true }
 mtp-client = { workspace = true, optional = true }
 mtp-files = { workspace = true, optional = true }
@@ -137,8 +142,11 @@ raw = ["mtp-files?/raw"]
 # HTTP/3 routing and WebTransport-based MTP hosting on one QUIC endpoint.
 web-server = ["dep:mtp-webserver", "dep:mtp-host", "mtp-codec/registry", "native"]
 
+# Storage sync hooks. Hosts serve them through `HostConfig::with_sync`.
+sync = ["dep:mtp-sync", "mtp-host?/sync", "mtp-webserver?/sync"]
+
 # Complete native server surface.
-full-server = ["host", "web-server", "crypto", "pipes"]
+full-server = ["host", "web-server", "crypto", "pipes", "sync"]
 
 # Self-signed certificate generation helper (requires crypto).
 tls = ["crypto", "mtp-crypto?/tls"]

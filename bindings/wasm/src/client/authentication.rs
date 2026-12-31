@@ -34,6 +34,10 @@ fn version_offer(versions: &[Version]) -> DataValue {
     )
 }
 
+fn capabilities() -> Vec<String> {
+    vec![mtp_codec::capabilities::SYNC.into()]
+}
+
 fn select_codec(
     selection: CommunicationValue,
     bootstrap: &TypeMap,
@@ -71,7 +75,11 @@ fn select_codec(
         ));
     }
     let codec = VersionedCodec::for_version(Registry::builtin(), version.clone())
-        .ok_or_else(|| js_error("host returned an unsupported negotiated protocol version"))?;
+        .ok_or_else(|| js_error("host returned an unsupported negotiated protocol version"))?
+        .with_capabilities(mtp_codec::capabilities::negotiate(
+            &selection,
+            &capabilities(),
+        ));
     mtp_codec::dictionary::verify_selection(&selection, codec.type_map())
         .map_err(|error| js_error(error.to_string()))?;
     Ok((version, codec))
@@ -88,6 +96,7 @@ async fn send_opening(
     let selection = transport.receiver.receive().await?;
     let (version, codec) = select_codec(selection, bootstrap, offered)?;
     transport.set_type_map(codec.type_map());
+    transport.set_capabilities(codec.capabilities());
     Ok((version, codec))
 }
 
@@ -196,6 +205,9 @@ impl WasmClient {
             hello =
                 hello.add_typed_default(DataType::Description, DataValue::Str(description.clone()));
         }
+        if let Some(capabilities) = mtp_codec::capabilities::encode(&capabilities()) {
+            hello = hello.add_typed_default(DataType::PeerCapabilities, capabilities);
+        }
 
         self.discover_opening(config, generation, async |transport| {
             let (version, codec) = send_opening(transport, &hello, &bootstrap, &offered).await?;
@@ -243,6 +255,9 @@ impl WasmClient {
         if let Some(description) = &config.description {
             ident =
                 ident.add_typed_default(DataType::Description, DataValue::Str(description.clone()));
+        }
+        if let Some(capabilities) = mtp_codec::capabilities::encode(&capabilities()) {
+            ident = ident.add_typed_default(DataType::PeerCapabilities, capabilities);
         }
         let (transport, assigned_id) = self
             .discover_opening(&config, generation, async |transport| {

@@ -79,6 +79,7 @@ export async function encode(
   const output = await definition.schema.parseAsync(structuredClone(value));
   const indexes: Record<string, string> = Object.create(null);
   for (const [name, project] of Object.entries(definition.indexes ?? {})) {
+    if (name.startsWith("\0")) throw new TypeError(`Reserved index: ${name}`);
     const index = await project(output);
     if (typeof index !== "string")
       throw new TypeError(`Invalid index: ${name}`);
@@ -129,5 +130,10 @@ export async function decode(
       throw new Error(`Missing migration for ${type} to version ${next}`);
     input = await migrate(input);
   }
-  return encode(definition, address, input, encryption);
+  const migrated = await encode(definition, address, input, encryption);
+  for (const [index, value] of Object.entries(record.indexes)) {
+    // Reserved entries belong to the SDK, not to the old projections.
+    if (index.startsWith("\0")) migrated.record.indexes[index] = value;
+  }
+  return migrated;
 }

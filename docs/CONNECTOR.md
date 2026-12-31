@@ -129,6 +129,18 @@ If the client sends an unsupported version (for example, v2.0 to the current
 repository builtin host), `negotiate` returns `None` and the connection is
 closed.
 
+## Capabilities
+
+Optional features are negotiated separately from the version. A client may list
+names in the reserved `PeerCapabilities` field of its opening frame. The host
+answers in the version selection with the names it supports too, or omits the
+field. Peers that predate the field ignore it.
+
+`connection.codec.supports(name)` reports the result on native peers, and
+`client.capabilities` in the SDK. The SDK offers `sync/1` by default. Native
+clients use `ClientConfig::with_capabilities`. Hosts offer `sync/1` when
+[storage sync](SYNC.md) is configured.
+
 ## Protocol Ping and Pong
 
 See [Protocol Reference](PROTOCOL-REFERENCE.md#protocol-keepalive).

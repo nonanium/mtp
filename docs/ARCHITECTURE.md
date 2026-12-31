@@ -43,6 +43,8 @@ cancellation also live in this crate. Bindings depend on it and supply streams;
 neither core nor pipes depends on bindings. Public pipe APIs use `mtp_pipes::*`
 or umbrella `mtp::pipes::*`, with no core compatibility exports.
 
+`mtp-sync` owns the [storage sync](SYNC.md) protocol: paging, ordering, access checks and acknowledgements. It depends on codec and common, but on no transport or database driver. Hosts connect peers to it, and applications supply the storage hooks.
+
 The top row represents application entry points. Native Rust code calls the client or host crates directly. Browser code calls the TypeScript SDK, which uses generated WASM bindings for the same codec and WebTransport session.
 Both clients exchange the same MTP frames with a host.
 

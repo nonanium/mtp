@@ -1,0 +1,399 @@
+//! The application side of storage sync: its tables, SQL, and access rules.
+
+use mtp::codec::DataValue;
+use mtp::sync::{
+    Access, Acknowledgement, Change, ChangePage, ChangeRequest, LogBounds, LoggedChange, Peer,
+    RecordChange, RecordState, Revision, SnapshotPage, SnapshotRequest, SnapshotState,
+    StoredRecord, SyncStore,
+};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Replicas that stay away longer no longer hold back compaction.
+const REPLICA_TTL_SECONDS: i64 = 90 * 24 * 60 * 60;
+
+/// The peer column value that grants access to everyone.
+pub(crate) const ANYONE: u64 = 0;
+
+const SCHEMA: &str = "
+    PRAGMA journal_mode = WAL;
+    PRAGMA synchronous = FULL;
+
+    -- A NULL value means that the server pruned its copy after delivery.
+    CREATE TABLE IF NOT EXISTS records (
+        scope TEXT NOT NULL,
+        type TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value BLOB,
+        PRIMARY KEY (scope, type, key)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS heads (
+        scope TEXT PRIMARY KEY,
+        oldest INTEGER NOT NULL,
+        head INTEGER NOT NULL
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS changes (
+        scope TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        type TEXT NOT NULL,
+        key TEXT NOT NULL,
+        PRIMARY KEY (scope, revision)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS acknowledgements (
+        scope TEXT NOT NULL,
+        replica TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        seen_at INTEGER NOT NULL,
+        PRIMARY KEY (scope, replica)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS access (
+        scope TEXT NOT NULL,
+        client_id TEXT NOT NULL,
+        generation TEXT NOT NULL,
+        PRIMARY KEY (scope, client_id)
+    ) WITHOUT ROWID;
+";
+
+#[derive(Clone)]
+pub(crate) struct Store {
+    connection: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub(crate) fn open(path: &str) -> rusqlite::Result<Self> {
+        let connection = Connection::open(path)?;
+        connection.execute_batch(SCHEMA)?;
+        Ok(Self {
+            connection: Arc::new(Mutex::new(connection)),
+        })
+    }
+
+    /// Run blocking SQLite work in one transaction, off the async threads.
+    pub(crate) async fn transaction<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<T> + Send + 'static,
+    ) -> rusqlite::Result<T> {
+        let connection = self.connection.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut connection = connection.lock().unwrap_or_else(PoisonError::into_inner);
+            let transaction = connection.transaction()?;
+            let result = work(&transaction)?;
+            transaction.commit()?;
+            Ok(result)
+        })
+        .await
+        .expect("database task panicked")
+    }
+
+    /// Allow a client to read a scope. A new generation cuts off older copies.
+    pub(crate) async fn grant(
+        &self,
+        scope: String,
+        client_id: u64,
+        generation: String,
+    ) -> rusqlite::Result<()> {
+        self.transaction(move |transaction| {
+            transaction.execute(
+                "INSERT OR REPLACE INTO access (scope, client_id, generation) VALUES (?1, ?2, ?3)",
+                params![scope, client_id.to_string(), generation],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn revoke(&self, scope: String, client_id: u64) -> rusqlite::Result<()> {
+        self.transaction(move |transaction| {
+            transaction.execute(
+                "DELETE FROM access WHERE scope = ?1 AND client_id = ?2",
+                params![scope, client_id.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Drop the whole log of a scope, so clients that are behind need a snapshot.
+    pub(crate) async fn compact(&self, scope: String) -> rusqlite::Result<()> {
+        self.transaction(move |transaction| {
+            let head = bounds(transaction, &scope)?.head;
+            discard_changes(transaction, &scope, head)
+        })
+        .await
+    }
+}
+
+fn revision(value: Revision) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn bounds(transaction: &Transaction<'_>, scope: &str) -> rusqlite::Result<LogBounds> {
+    let bounds = transaction
+        .query_row(
+            "SELECT oldest, head FROM heads WHERE scope = ?1",
+            [scope],
+            |row| {
+                Ok(LogBounds {
+                    oldest: row.get::<_, i64>(0)?.cast_unsigned(),
+                    head: row.get::<_, i64>(1)?.cast_unsigned(),
+                })
+            },
+        )
+        .optional()?;
+    Ok(bounds.unwrap_or(LogBounds { oldest: 1, head: 0 }))
+}
+
+fn discard_changes(
+    transaction: &Transaction<'_>,
+    scope: &str,
+    through: Revision,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "DELETE FROM changes WHERE scope = ?1 AND revision <= ?2",
+        params![scope, revision(through)],
+    )?;
+    transaction.execute(
+        "UPDATE heads SET oldest = MAX(oldest, ?2) WHERE scope = ?1",
+        params![scope, revision(through + 1)],
+    )?;
+    Ok(())
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs().cast_signed())
+}
+
+// Values here contain no type IDs, so the same bytes work for every type map.
+fn decode(bytes: &[u8]) -> rusqlite::Result<DataValue> {
+    DataValue::try_from_bytes(bytes).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
+    })
+}
+
+impl RecordChange<&Transaction<'_>> for Store {
+    type Output = rusqlite::Result<Revision>;
+
+    fn record_change(&self, transaction: &Transaction<'_>, change: Change) -> Self::Output {
+        let Change {
+            scope,
+            data_type,
+            key,
+            state,
+        } = change;
+
+        match state {
+            RecordState::Upsert(value) => {
+                let bytes = value
+                    .to_bytes()
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                transaction.execute(
+                    "INSERT OR REPLACE INTO records (scope, type, key, value)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![scope, data_type, key, bytes],
+                )?;
+            }
+            RecordState::Deleted => {
+                transaction.execute(
+                    "DELETE FROM records WHERE scope = ?1 AND type = ?2 AND key = ?3",
+                    params![scope, data_type, key],
+                )?;
+            }
+            RecordState::Pruned => {
+                transaction.execute(
+                    "UPDATE records SET value = NULL WHERE scope = ?1 AND type = ?2 AND key = ?3",
+                    params![scope, data_type, key],
+                )?;
+            }
+        }
+
+        let head = transaction.query_row(
+            "INSERT INTO heads (scope, oldest, head) VALUES (?1, 1, 1)
+             ON CONFLICT (scope) DO UPDATE SET head = head + 1
+             RETURNING head",
+            [&scope],
+            |row| row.get::<_, i64>(0),
+        )?;
+        transaction.execute(
+            "INSERT INTO changes (scope, revision, type, key) VALUES (?1, ?2, ?3, ?4)",
+            params![scope, head, data_type, key],
+        )?;
+        Ok(head.cast_unsigned())
+    }
+}
+
+impl SyncStore for Store {
+    type Error = rusqlite::Error;
+
+    async fn authorize(&self, peer: &Peer, scope: &str) -> rusqlite::Result<Option<Access>> {
+        // An ID that was never proven must not unlock someone else's grant.
+        let client_id = if peer.authenticated {
+            peer.client_id
+        } else {
+            ANYONE
+        };
+        let scope = scope.to_owned();
+        self.transaction(move |transaction| {
+            transaction
+                .query_row(
+                    "SELECT generation FROM access WHERE scope = ?1 AND client_id IN (?2, ?3)
+                     ORDER BY client_id = ?3 LIMIT 1",
+                    params![scope, client_id.to_string(), ANYONE.to_string()],
+                    |row| {
+                        Ok(Access {
+                            generation: row.get(0)?,
+                        })
+                    },
+                )
+                .optional()
+        })
+        .await
+    }
+
+    async fn bounds(&self, scope: &str) -> rusqlite::Result<LogBounds> {
+        let scope = scope.to_owned();
+        self.transaction(move |transaction| bounds(transaction, &scope))
+            .await
+    }
+
+    async fn changes(&self, request: ChangeRequest) -> rusqlite::Result<ChangePage> {
+        self.transaction(move |transaction| {
+            let mut statement = transaction.prepare_cached(
+                "SELECT changes.revision, changes.type, changes.key,
+                        records.key IS NOT NULL, records.value
+                 FROM changes LEFT JOIN records USING (scope, type, key)
+                 WHERE scope = ?1 AND revision > ?2 ORDER BY revision LIMIT ?3",
+            )?;
+            let mut rows = statement.query(params![
+                request.scope,
+                revision(request.after),
+                i64::try_from(request.limit).unwrap_or(i64::MAX)
+            ])?;
+
+            let mut changes = Vec::new();
+            let mut size = 0;
+            while let Some(row) = rows.next()? {
+                let exists: bool = row.get(3)?;
+                let value: Option<Vec<u8>> = row.get(4)?;
+                size += value.as_ref().map_or(0, Vec::len);
+                changes.push(LoggedChange {
+                    revision: row.get::<_, i64>(0)?.cast_unsigned(),
+                    data_type: row.get(1)?,
+                    key: row.get(2)?,
+                    state: match (exists, value) {
+                        (false, _) => RecordState::Deleted,
+                        (true, None) => RecordState::Pruned,
+                        (true, Some(value)) => RecordState::Upsert(decode(&value)?),
+                    },
+                });
+                if size >= request.max_bytes {
+                    break;
+                }
+            }
+
+            Ok(ChangePage {
+                bounds: bounds(transaction, &request.scope)?,
+                changes,
+            })
+        })
+        .await
+    }
+
+    async fn snapshot(&self, request: SnapshotRequest) -> rusqlite::Result<SnapshotPage> {
+        self.transaction(move |transaction| {
+            let types = vec!["?"; request.types.len()].join(", ");
+            let (after_type, after_key) = request.after.unwrap_or_default();
+            let mut statement = transaction.prepare_cached(&format!(
+                "SELECT type, key, value FROM records
+                 WHERE scope = ? AND (type, key) > (?, ?) AND type IN ({types})
+                 ORDER BY type, key"
+            ))?;
+            let arguments = [request.scope.clone(), after_type, after_key]
+                .into_iter()
+                .chain(request.types)
+                .map(Value::Text);
+            let mut rows = statement.query(params_from_iter(arguments))?;
+
+            let mut records = Vec::new();
+            let mut size = 0;
+            let mut more = false;
+            while let Some(row) = rows.next()? {
+                if records.len() >= request.limit || size >= request.max_bytes {
+                    more = true;
+                    break;
+                }
+                let value: Option<Vec<u8>> = row.get(2)?;
+                size += value.as_ref().map_or(0, Vec::len);
+                records.push(StoredRecord {
+                    data_type: row.get(0)?,
+                    key: row.get(1)?,
+                    state: match value {
+                        Some(value) => SnapshotState::Present(decode(&value)?),
+                        None => SnapshotState::Pruned,
+                    },
+                });
+            }
+
+            Ok(SnapshotPage {
+                revision: bounds(transaction, &request.scope)?.head,
+                records,
+                more,
+            })
+        })
+        .await
+    }
+
+    async fn acknowledge(&self, acknowledgement: &Acknowledgement) -> rusqlite::Result<()> {
+        let Acknowledgement {
+            scope,
+            replica,
+            revision: acknowledged,
+            ..
+        } = acknowledgement.clone();
+        self.transaction(move |transaction| {
+            transaction.execute(
+                "INSERT INTO acknowledgements (scope, replica, revision, seen_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (scope, replica) DO UPDATE SET
+                    revision = MAX(revision, excluded.revision), seen_at = excluded.seen_at",
+                params![scope, replica, revision(acknowledged), now()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Discard changes that every recently seen replica has stored.
+    async fn acknowledged(&self, acknowledgement: &Acknowledgement) {
+        let scope = acknowledgement.scope.clone();
+        let result = self
+            .transaction(move |transaction| {
+                transaction.execute(
+                    "DELETE FROM acknowledgements WHERE scope = ?1 AND seen_at < ?2",
+                    params![scope, now() - REPLICA_TTL_SECONDS],
+                )?;
+                let delivered: Option<i64> = transaction.query_row(
+                    "SELECT MIN(revision) FROM acknowledgements WHERE scope = ?1",
+                    [&scope],
+                    |row| row.get(0),
+                )?;
+                match delivered {
+                    Some(delivered) => {
+                        discard_changes(transaction, &scope, delivered.cast_unsigned())
+                    }
+                    None => Ok(()),
+                }
+            })
+            .await;
+        if let Err(error) = result {
+            eprintln!("Could not compact {}: {error}", acknowledgement.scope);
+        }
+    }
+}

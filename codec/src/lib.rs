@@ -1,3 +1,4 @@
+pub mod capabilities;
 pub mod communication_value;
 pub mod data_value;
 pub mod dictionary;

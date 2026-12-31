@@ -201,8 +201,9 @@ export function decodeWithLimits(
 export function decodeDataValueWithLimits(
   value: MTPBytesInput,
   limits: MTPReceiveLimits,
+  version?: string,
 ): MTPDataValue {
-  return bindings.parse_data_value_with_limits(bytesFrom(value, "data value"), limits);
+  return bindings.parse_data_value_with_limits(bytesFrom(value, "data value"), limits, version);
 }
 
 export function format(frame: MTPBytesInput): string {

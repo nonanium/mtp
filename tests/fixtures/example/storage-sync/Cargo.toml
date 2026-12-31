@@ -1,0 +1,12 @@
+[package]
+name = "storage-sync"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.23"
+mtp = { path = "../../../..", features = ["crypto", "sync", "tls", "web-server"] }
+rusqlite = { version = "0.40", features = ["bundled"] }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
+tracing-subscriber = "0.3.23"

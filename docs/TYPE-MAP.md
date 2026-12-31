@@ -128,6 +128,15 @@ into that WASM client. The Vite-generated `MTPCommunicationType` and `MTPDataTyp
 unions contain reserved names and the application names from that version only.
 The selected version must be present in `type_maps`.
 
+### Dictionary fingerprint
+
+Peers compare a hash of the selected version's names and IDs during the
+handshake and reject a mismatch. It covers reserved and application types.
+Reserved entries marked `negotiated` in `type-map/reserved.json` are left out:
+peers use them only after agreeing on a [capability](./CONNECTOR.md#capabilities),
+so adding one does not cut off builds that predate it. Add future optional
+reserved types the same way.
+
 ### Local storage types
 
 The [offline storage API](./STORAGE.md) uses these names for variables and collections.

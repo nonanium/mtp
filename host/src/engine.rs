@@ -102,19 +102,12 @@ pub struct HandshakeResult {
 /// shared `HostConfig` and delegate the full opening handshake to it.
 pub struct HandshakeEngine {
     registry: Registry,
-    #[cfg(feature = "crypto")]
     config: Arc<HostConfig>,
 }
 
 impl HandshakeEngine {
-    #[cfg(feature = "crypto")]
     pub fn new(registry: Registry, config: Arc<HostConfig>) -> Self {
         Self { registry, config }
-    }
-
-    #[cfg(not(feature = "crypto"))]
-    pub fn new(registry: Registry, _config: Arc<HostConfig>) -> Self {
-        Self { registry }
     }
 
     /// Run the complete opening handshake with the given transport pair.
@@ -302,7 +295,10 @@ impl HandshakeEngine {
             return Err(AcceptError::Receive(error));
         }
 
-        send_selection_bootstrap(sender, &negotiated, &bootstrap)
+        let capabilities =
+            mtp_codec::capabilities::negotiate(&first_msg, &self.config.capabilities());
+        let codec = codec.with_capabilities(capabilities);
+        send_selection_bootstrap(sender, &codec, &bootstrap)
             .await
             .map_err(AcceptError::Send)?;
         sender.set_type_map(codec.type_map()).await;
@@ -515,17 +511,23 @@ fn parse_version_offer(message: &CommunicationValue) -> Option<Vec<Version>> {
 
 async fn send_selection_bootstrap<S: HandshakeSender>(
     sender: &S,
-    version: &Version,
+    codec: &VersionedCodec,
     bootstrap: &TypeMap,
 ) -> Result<(), CommunicationError> {
-    let selection =
+    let mut selection =
         CommunicationValue::new_with_type_map(CommunicationType::IdentificationResponse, bootstrap)
             .add_typed_default(DataType::Connected, DataValue::BoolTrue)
-            .add_typed_default(DataType::Version, DataValue::Str(version.to_string()))
+            .add_typed_default(
+                DataType::Version,
+                DataValue::Str(codec.version().to_string()),
+            )
             .add_typed_default(
                 DataType::DictionaryFingerprint,
-                mtp_codec::dictionary::value(&TypeMap::new(version.clone()))?,
+                mtp_codec::dictionary::value(codec.type_map())?,
             );
+    if let Some(capabilities) = mtp_codec::capabilities::encode(codec.capabilities()) {
+        selection = selection.add_typed_default(DataType::PeerCapabilities, capabilities);
+    }
     sender.send(&selection).await
 }
 

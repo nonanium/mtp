@@ -185,21 +185,23 @@ impl HandshakeContext {
             .accept_with_context(&sender, &receiver, authentication_context)
             .await?;
         #[cfg(feature = "crypto")]
-        {
-            Ok(Some(self.connection_from_handshake_result(
-                sender, receiver, result,
-            )))
-        }
+        let connection = self.connection_from_handshake_result(sender, receiver, result);
         #[cfg(not(feature = "crypto"))]
-        {
-            Ok(Some(self.connection_from_parts(
-                sender,
-                receiver,
-                result.negotiated_version,
-                result.codec,
-                result.description,
-            )))
-        }
+        let connection = self.connection_from_parts(
+            sender,
+            receiver,
+            result.negotiated_version,
+            result.codec,
+            result.description,
+        );
+
+        #[cfg(feature = "sync")]
+        let connection = {
+            let mut connection = connection;
+            connection.start_sync(&self.config);
+            connection
+        };
+        Ok(Some(connection))
     }
 
     #[cfg(feature = "crypto")]
@@ -259,6 +261,8 @@ impl HandshakeContext {
                 _dispatcher_task: task,
                 _connection_guard: None,
                 _session_task: None,
+                #[cfg(feature = "sync")]
+                sync_session: None,
                 auth_state: result.auth_state,
                 client_id: result.client_id,
                 client_public_key: result.client_public_key,
@@ -286,6 +290,8 @@ impl HandshakeContext {
                 _dispatcher_task: task,
                 _connection_guard: None,
                 _session_task: None,
+                #[cfg(feature = "sync")]
+                sync_session: None,
                 auth_state: result.auth_state,
                 client_id: result.client_id,
                 client_public_key: result.client_public_key,
@@ -354,6 +360,8 @@ impl HandshakeContext {
                 _dispatcher_task: task,
                 _connection_guard: None,
                 _session_task: None,
+                #[cfg(feature = "sync")]
+                sync_session: None,
             }
         }
 
@@ -377,6 +385,8 @@ impl HandshakeContext {
                 _dispatcher_task: task,
                 _connection_guard: None,
                 _session_task: None,
+                #[cfg(feature = "sync")]
+                sync_session: None,
             }
         }
     }

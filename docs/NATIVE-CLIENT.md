@@ -43,6 +43,7 @@ let config = ClientConfig::new("https://host.example.com:4433")
 | `allowed_transports`    | `TransportSet`     | `ALL`            | Protocols the client may try                |
 | `client_id`             | `u64`              | `0`              | Client identifier (for login)               |
 | `description`           | `Option<String>`   | `None`           | Optional label sent to host                 |
+| `capabilities`          | `Vec<String>`      | empty            | Optional [features](CONNECTOR.md#capabilities) to offer |
 | `policy`                | `Policy`           | default          | Transport policy (timeouts, send mode)      |
 | `ping_interval`         | `Duration`         | `Duration::ZERO` | Interval between protocol Ping frames       |
 | `ping_jitter`           | `Option<Duration>` | `None`           | Random jitter added to each interval        |

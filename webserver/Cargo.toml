@@ -35,4 +35,5 @@ hyper = { version = "1", features = ["client", "http2"] }
 [features]
 default = []
 crypto = ["mtp-host/crypto", "mtp-h3/crypto"]
+sync = ["mtp-host/sync"]
 pipes = ["mtp-host/pipes", "mtp-native/pipes", "mtp-h3/pipes"]

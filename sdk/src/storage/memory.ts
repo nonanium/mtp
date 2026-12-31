@@ -82,6 +82,7 @@ export class MemoryAdapter implements StorageAdapter {
   async read(
     scope: string,
     query: StorageQuery,
+    limit?: number,
   ): Promise<{ revision: number; records: StoredRecord[] }> {
     this.#assertOpen();
     const state = this.#scopes.get(scope);
@@ -96,13 +97,12 @@ export class MemoryAdapter implements StorageAdapter {
       const entries = table.indexes.get(query.index);
 
       if (bounds && entries) {
+        const start = lowerBound(entries, bounds.lower);
+        const end = bounds.upper === undefined
+          ? entries.length
+          : lowerBound(entries, bounds.upper);
         records = entries
-          .slice(
-            lowerBound(entries, bounds.lower),
-            bounds.upper === undefined
-              ? undefined
-              : lowerBound(entries, bounds.upper),
-          )
+          .slice(start, limit === undefined ? end : Math.min(end, start + limit))
           .map(({ key }) => table.records.get(key)!);
       }
     }

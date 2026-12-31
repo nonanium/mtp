@@ -33,9 +33,11 @@ export interface StorageCommit {
 export interface StorageAdapter {
   // Return one snapshot, ordered by index value then primary key (UTF-16 code units).
   // Intersect all filters on the selected index or primary key; from is inclusive, to exclusive.
+  // A positive integer limit asks for only the first records; ignoring it is allowed.
   read(
     scope: string,
     query: StorageQuery,
+    limit?: number,
   ): Promise<{ revision: number; records: StoredRecord[] }>;
   // Atomically check the scope revision and apply the batch. Empty batches only check.
   // Applying a nonempty batch advances the revision by exactly one.

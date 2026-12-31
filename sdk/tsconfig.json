@@ -24,6 +24,7 @@
     "src/raw/**/*.ts",
     "src/sdk/**/*.ts",
     "src/storage/**/*.ts",
+    "src/sync/**/*.ts",
     "src/type-map/**/*.ts",
     "src/vite/**/*.ts",
   ],

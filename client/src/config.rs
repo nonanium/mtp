@@ -15,6 +15,8 @@ pub struct ClientConfig {
     pub allowed_transports: TransportSet,
     pub client_id: u64,
     pub description: Option<String>,
+    /// Optional features to offer, such as `mtp_codec::capabilities::SYNC`.
+    pub capabilities: Vec<String>,
     pub policy: Policy,
     pub ping_interval: Duration,
     pub ping_jitter: Option<Duration>,
@@ -35,6 +37,7 @@ impl ClientConfig {
             allowed_transports: TransportSet::default(),
             client_id: 0,
             description: None,
+            capabilities: Vec::new(),
             policy: Policy::default(),
             ping_interval: Duration::ZERO,
             ping_jitter: None,
@@ -73,6 +76,12 @@ impl ClientConfig {
 
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    /// Offer optional features. The accepted subset is on `connection.codec`.
+    pub fn with_capabilities(mut self, capabilities: impl IntoIterator<Item = String>) -> Self {
+        self.capabilities = capabilities.into_iter().collect();
         self
     }
 

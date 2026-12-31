@@ -499,8 +499,9 @@ async fn mtp_connect(
 }
 
 #[tauri::command]
-async fn mtp_clear_credentials(
+async fn mtp_clear_credentials<R: Runtime>(
     name: String,
+    app: tauri::AppHandle<R>,
     state: State<'_, Bridge>,
 ) -> Result<(), crate::BridgeError> {
     let _persistence = state.persistence.lock().await;
@@ -515,10 +516,7 @@ async fn mtp_clear_credentials(
         .lock()
         .await
         .retain(|(owner, _), _| owner != &name);
-    state.views.lock().await.remove(&name);
-    if let Some(task) = state.attachments.lock().await.remove(&name) {
-        task.abort();
-    }
+    remove_attachments(&app, &state, &name).await;
     state.identities.entries.lock().await.remove(&name);
     #[cfg(all(feature = "mobile", target_os = "android"))]
     (state.android)(state.identities.durable_configuration().await?)?;
@@ -642,6 +640,10 @@ async fn mtp_dictionary_identity(
         .attach(&name)
         .await
         .ok_or("connection is not initialized")?;
+    dictionary_identity(&session)
+}
+
+fn dictionary_identity(session: &crate::Session) -> Result<serde_json::Value, crate::BridgeError> {
     let connection = session.connection();
     let dictionary = connection.codec.type_map();
     let fingerprint = dictionary
@@ -656,11 +658,17 @@ async fn mtp_dictionary_identity(
         "version": dictionary.version.to_string(),
         "fingerprint": fingerprint,
         "transportProtocol": transport_protocol,
+        "capabilities": connection.codec.capabilities(),
+        "clientId": connection.client_id.to_string(),
     }))
 }
 
 #[tauri::command]
-async fn mtp_stop(name: String, state: State<'_, Bridge>) -> Result<(), crate::BridgeError> {
+async fn mtp_stop<R: Runtime>(
+    name: String,
+    app: tauri::AppHandle<R>,
+    state: State<'_, Bridge>,
+) -> Result<(), crate::BridgeError> {
     #[cfg(feature = "mobile")]
     if let Some(owner) = crate::mobile::lifecycle() {
         owner.remove(&name).await;
@@ -672,10 +680,7 @@ async fn mtp_stop(name: String, state: State<'_, Bridge>) -> Result<(), crate::B
         .lock()
         .await
         .retain(|(owner, _), _| owner != &name);
-    state.views.lock().await.remove(&name);
-    if let Some(task) = state.attachments.lock().await.remove(&name) {
-        task.abort();
-    }
+    remove_attachments(&app, &state, &name).await;
     Ok(())
 }
 
@@ -701,6 +706,45 @@ async fn mtp_detach<R: Runtime>(
     Ok(())
 }
 
+async fn remove_attachments<R: Runtime>(app: &tauri::AppHandle<R>, state: &Bridge, name: &str) {
+    let mut attachments = state.attachments.lock().await;
+    let mut views = state.views.lock().await;
+    if let Some(task) = attachments.remove(name) {
+        task.abort();
+    }
+    if let Some(windows) = views.remove(name) {
+        emit_to_windows(
+            app,
+            &windows,
+            name,
+            &serde_json::json!({ "connected": false }),
+        );
+    }
+}
+
+async fn emit_to_views<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    views: &Mutex<AttachedViews>,
+    name: &str,
+    payload: &impl serde::Serialize,
+) {
+    if let Some(windows) = views.lock().await.get(name) {
+        emit_to_windows(app, windows, name, payload);
+    }
+}
+
+fn emit_to_windows<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    windows: &std::collections::HashSet<(String, String)>,
+    name: &str,
+    payload: &impl serde::Serialize,
+) {
+    let labels: std::collections::HashSet<_> = windows.iter().map(|(label, _)| label).collect();
+    for label in labels {
+        let _ = app.emit_to(label.as_str(), "mtp://event", (name, payload));
+    }
+}
+
 #[tauri::command]
 async fn mtp_attach<R: Runtime>(
     name: String,
@@ -708,7 +752,7 @@ async fn mtp_attach<R: Runtime>(
     app: tauri::AppHandle<R>,
     window: tauri::WebviewWindow<R>,
     state: State<'_, Bridge>,
-) -> Result<(), crate::BridgeError> {
+) -> Result<serde_json::Value, crate::BridgeError> {
     let _session = state
         .manager
         .registry
@@ -727,65 +771,69 @@ async fn mtp_attach<R: Runtime>(
         .get(&name)
         .is_some_and(|task| !task.is_finished())
     {
-        return Ok(());
+        return attachment_identity(&state, &name).await;
     }
     let mut sessions = state.manager.registry.watch(&name).await;
     let event_name = name.clone();
     let pipes = state.pipes.clone();
     let views = state.views.clone();
     attachments.insert(
-        name,
+        name.clone(),
         tokio::spawn(async move {
+            let offline = serde_json::json!({ "connected": false });
+            let online = serde_json::json!({ "connected": true });
             loop {
                 let session = sessions.borrow_and_update().clone();
-                let Some(session) = session else {
-                    if sessions.changed().await.is_err() { break; }
-                    continue;
-                };
-                let mut subscription = session.subscribe(32).await;
-                let mut pipe_offers = session.subscribe_pipes(32).await;
-                loop {
-                tokio::select! {
-                    _ = sessions.changed() => { break; }
-                    frame = subscription.receive() => {
-                        let Some(frame) = frame else {
-                            let _ = sessions.changed().await;
-                            break;
-                        };
-                        if let Ok(bytes) = frame.to_bytes() {
-                            let attached = views.lock().await;
-                            if let Some(windows) = attached.get(&event_name) {
-                                let labels: std::collections::HashSet<_> = windows.iter().map(|(label, _)| label).collect();
-                                for label in labels {
-                                    let _ = app.emit_to(label.as_str(), "mtp://event", (&event_name, &bytes));
+                if let Some(session) = session.filter(|session| !session.is_closed()) {
+                    let mut subscription = session.subscribe(32).await;
+                    let mut pipe_offers = session.subscribe_pipes(32).await;
+                    // Views subscribe on this event, so listen to the session first.
+                    emit_to_views(&app, &views, &event_name, &online).await;
+                    loop {
+                        tokio::select! {
+                            changed = sessions.changed() => {
+                                if changed.is_err() { return; }
+                                break;
+                            }
+                            frame = subscription.receive() => {
+                                let Some(frame) = frame else { break; };
+                                if let Ok(bytes) = frame.to_bytes() {
+                                    emit_to_views(&app, &views, &event_name, &bytes).await;
                                 }
                             }
-                        }
-                    }
-                    offer = pipe_offers.recv() => {
-                        let Some(offer) = offer else {
-                            let _ = sessions.changed().await;
-                            break;
-                        };
-                        #[derive(Clone, serde::Serialize)]
-                        #[serde(rename_all = "camelCase")]
-                        struct Offer { pipe_id: u32, description: String }
-                        let payload = Offer { pipe_id: offer.id().get(), description: offer.description().into() };
-                        pipes.offer(&event_name, offer).await;
-                        let attached = views.lock().await;
-                        if let Some(windows) = attached.get(&event_name) {
-                            let labels: std::collections::HashSet<_> = windows.iter().map(|(label, _)| label).collect();
-                            for label in labels {
-                                let _ = app.emit_to(label.as_str(), "mtp://event", (&event_name, &payload));
+                            offer = pipe_offers.recv() => {
+                                let Some(offer) = offer else { break; };
+                                #[derive(serde::Serialize)]
+                                #[serde(rename_all = "camelCase")]
+                                struct Offer { pipe_id: u32, description: String }
+                                let payload = Offer { pipe_id: offer.id().get(), description: offer.description().into() };
+                                pipes.offer(&event_name, offer).await;
+                                emit_to_views(&app, &views, &event_name, &payload).await;
                             }
                         }
                     }
-                }
+                } else {
+                    emit_to_views(&app, &views, &event_name, &offline).await;
+                    if sessions.changed().await.is_err() { return; }
                 }
             }
         }),
     );
-    Ok(())
+    attachment_identity(&state, &name).await
+}
+
+async fn attachment_identity(
+    state: &Bridge,
+    name: &str,
+) -> Result<serde_json::Value, crate::BridgeError> {
+    let dictionary = state
+        .manager
+        .registry
+        .attach(name)
+        .await
+        .map(|session| dictionary_identity(&session))
+        .transpose()?;
+    Ok(serde_json::json!({ "dictionary": dictionary }))
 }
 
 pub fn init<R: Runtime>(manager: Arc<Manager>) -> TauriPlugin<R> {

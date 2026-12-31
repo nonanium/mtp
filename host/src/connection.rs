@@ -17,7 +17,12 @@ mod connection_capability {
     pub trait Sealed {}
 }
 
-pub trait MtpSenderLike: connection_capability::Sealed + Clone + Send + Sync {}
+pub trait MtpSenderLike: connection_capability::Sealed + Clone + Send + Sync {
+    fn send_message(
+        &self,
+        message: &CommunicationValue,
+    ) -> impl std::future::Future<Output = Result<(), CommunicationError>> + Send;
+}
 pub trait MtpReceiverLike: connection_capability::Sealed + Clone + Send + Sync {
     fn receive_message(
         &self,
@@ -25,7 +30,11 @@ pub trait MtpReceiverLike: connection_capability::Sealed + Clone + Send + Sync {
 }
 
 impl connection_capability::Sealed for mtp_native::Sender {}
-impl MtpSenderLike for mtp_native::Sender {}
+impl MtpSenderLike for mtp_native::Sender {
+    async fn send_message(&self, message: &CommunicationValue) -> Result<(), CommunicationError> {
+        self.send(message).await
+    }
+}
 impl connection_capability::Sealed for mtp_native::Receiver {}
 impl MtpReceiverLike for mtp_native::Receiver {
     async fn receive_message(&self) -> Result<CommunicationValue, CommunicationError> {
@@ -36,7 +45,11 @@ impl<C: mtp_core::TransportConnection> connection_capability::Sealed
     for mtp_core::GenericSender<C>
 {
 }
-impl<C: mtp_core::TransportConnection> MtpSenderLike for mtp_core::GenericSender<C> {}
+impl<C: mtp_core::TransportConnection> MtpSenderLike for mtp_core::GenericSender<C> {
+    async fn send_message(&self, message: &CommunicationValue) -> Result<(), CommunicationError> {
+        self.send(message).await
+    }
+}
 impl<C: mtp_core::TransportConnection> connection_capability::Sealed
     for mtp_core::GenericReceiver<C>
 {
@@ -80,6 +93,8 @@ pub struct MTPConnection<
     pub(crate) _connection_guard: Option<tokio::sync::OwnedSemaphorePermit>,
     /// Cancels host-owned transport work when the application drops this connection.
     pub(crate) _session_task: Option<tokio::task::JoinHandle<()>>,
+    #[cfg(feature = "sync")]
+    pub(crate) sync_session: Option<mtp_sync::SyncSession>,
     #[cfg(feature = "crypto")]
     pub auth_state: crate::error::AuthState,
     #[cfg(feature = "crypto")]
@@ -101,9 +116,59 @@ impl<S, R, P> MTPConnection<S, R, P> {
         self._session_task = Some(task);
     }
 
+    /// Hand a frame to the sync session, or give it back to the application.
+    fn route(&self, message: CommunicationValue) -> Option<CommunicationValue> {
+        #[cfg(feature = "sync")]
+        if message.is_type(mtp_codec::CommunicationType::StorageSync) {
+            if let Some(session) = &self.sync_session {
+                session.accept(message);
+            }
+            return None;
+        }
+        Some(message)
+    }
+
     #[cfg(feature = "crypto")]
     pub fn set_guest_id_lease(&mut self, lease: Option<crate::engine::GuestIdLease>) {
         self.guest_id_lease = lease;
+    }
+}
+
+#[cfg(feature = "sync")]
+impl<S: MtpSenderLike + 'static, R, P> MTPConnection<S, R, P> {
+    /// Start serving sync if the host is configured for it and the peer
+    /// supports it. Call this once the peer's identity is set.
+    pub fn start_sync(&mut self, config: &crate::HostConfig) {
+        let Some(service) = config
+            .sync
+            .as_ref()
+            .filter(|_| self.codec.supports(mtp_codec::capabilities::SYNC))
+        else {
+            return;
+        };
+        #[cfg(feature = "crypto")]
+        let (client_id, authenticated) = (
+            self.client_id,
+            self.auth_state == crate::error::AuthState::Authenticated,
+        );
+        #[cfg(not(feature = "crypto"))]
+        let (client_id, authenticated) = (0, false);
+        let sender = self.sender.clone();
+
+        self.sync_session = Some(service.open(
+            mtp_sync::Peer {
+                client_id,
+                authenticated,
+                description: self.description.clone(),
+                remote_addr: self.remote_addr,
+            },
+            self.codec.type_map().clone(),
+            config.policy.max_message_size,
+            Box::new(move |message| {
+                let sender = sender.clone();
+                Box::pin(async move { sender.send_message(&message).await })
+            }),
+        ));
     }
 }
 
@@ -191,6 +256,8 @@ where
             _dispatcher_task: task,
             _connection_guard: None,
             _session_task: None,
+            #[cfg(feature = "sync")]
+            sync_session: None,
             #[cfg(feature = "crypto")]
             auth_state: crate::error::AuthState::Unauthenticated,
             #[cfg(feature = "crypto")]
@@ -250,6 +317,8 @@ where
             _dispatcher_task: task,
             _connection_guard: None,
             _session_task: None,
+            #[cfg(feature = "sync")]
+            sync_session: None,
             #[cfg(feature = "crypto")]
             auth_state: crate::error::AuthState::Unauthenticated,
             #[cfg(feature = "crypto")]
@@ -304,6 +373,8 @@ impl<S, R, P> MTPConnection<S, R, P> {
             _dispatcher_task: tokio::spawn(async {}),
             _connection_guard: None,
             _session_task: None,
+            #[cfg(feature = "sync")]
+            sync_session: None,
             #[cfg(feature = "crypto")]
             auth_state: crate::error::AuthState::Unauthenticated,
             #[cfg(feature = "crypto")]
@@ -317,11 +388,15 @@ impl<S, R, P> MTPConnection<S, R, P> {
 }
 
 #[cfg(not(feature = "pipes"))]
-impl<S: MtpSenderLike, R: MtpReceiverLike> MTPConnection<S, R> {
+impl<S: MtpSenderLike, R: MtpReceiverLike, P> MTPConnection<S, R, P> {
     pub async fn receive(&self) -> Result<CommunicationValue, CommunicationError> {
-        let mut message = self.receiver.receive_message().await?;
-        message.set_type_map(self.codec.type_map());
-        Ok(message)
+        loop {
+            let mut message = self.receiver.receive_message().await?;
+            message.set_type_map(self.codec.type_map());
+            if let Some(message) = self.route(message) {
+                return Ok(message);
+            }
+        }
     }
 }
 
@@ -333,13 +408,17 @@ where
 {
     pub async fn receive(&self) -> Result<CommunicationValue, CommunicationError> {
         let mut rx = self.app_rx.lock().await;
-        match rx.recv().await {
-            Some(Ok(mut message)) => {
-                message.set_type_map(self.codec.type_map());
-                Ok(message)
+        loop {
+            match rx.recv().await {
+                Some(Ok(mut message)) => {
+                    message.set_type_map(self.codec.type_map());
+                    if let Some(message) = self.route(message) {
+                        return Ok(message);
+                    }
+                }
+                Some(Err(error)) => return Err(error),
+                None => return Err(CommunicationError::ConnectionLost),
             }
-            Some(Err(error)) => Err(error),
-            None => Err(CommunicationError::ConnectionLost),
         }
     }
 

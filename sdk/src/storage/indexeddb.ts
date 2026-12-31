@@ -41,6 +41,7 @@ export class IndexedDBAdapter implements StorageAdapter {
   async read(
     scope: string,
     query: StorageQuery,
+    limit?: number,
   ): Promise<{ revision: number; records: StoredRecord[] }> {
     // Opening is asynchronous, so later caller mutations must not affect the query.
     query = { ...query };
@@ -73,6 +74,7 @@ export class IndexedDBAdapter implements StorageAdapter {
           rows = result<Row[]>(
             (query.index === undefined ? store : store.index(BY_INDEX)).getAll(
               range,
+              limit,
             ),
           );
         }

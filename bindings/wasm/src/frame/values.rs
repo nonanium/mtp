@@ -229,26 +229,37 @@ pub(super) fn js_to_data_value_with_context(
 /// explicitly opens and verifies them.
 #[wasm_bindgen(unchecked_return_type = "ParsedDataValue")]
 pub fn parse_data_value(value: &[u8]) -> Result<JsValue, JsValue> {
-    parse_data_value_with_decode_limits(value, DecodeLimits::default())
+    parse_data_value_with_decode_limits(value, DecodeLimits::default(), &TypeMap::latest())
 }
 
 pub(super) fn parse_data_value_with_decode_limits(
     value: &[u8],
     limits: DecodeLimits,
+    type_map: &TypeMap,
 ) -> Result<JsValue, JsValue> {
     let value = DataValue::try_from_bytes_with_limits(value, limits)
         .map_err(|error| decode_error(error, "decode data value failed"))?;
-    let tm = TypeMap::new(PROTOCOL_VERSION);
-    data_value_to_js(&value, &tm)
+    data_value_to_js(&value, type_map)
 }
 
 /// Parse a standalone serialized `DataValue` with the caller's bounded
 /// receive policy. The compatibility `parse_data_value` entry point retains
 /// the default policy for existing callers.
 #[wasm_bindgen(unchecked_return_type = "ParsedDataValue")]
-pub fn parse_data_value_with_limits(value: &[u8], limits: JsValue) -> Result<JsValue, JsValue> {
+pub fn parse_data_value_with_limits(
+    value: &[u8],
+    limits: JsValue,
+    version: Option<String>,
+) -> Result<JsValue, JsValue> {
     let limits = crate::client::decode_limits_from_js(&limits)?;
-    parse_data_value_with_decode_limits(value, limits)
+    let type_map = match version {
+        Some(version) => mtp_type_map::Version::parse(&version)
+            .map(TypeMap::new)
+            .filter(|map| map.fingerprint().is_some())
+            .ok_or_else(|| js_error("unknown protocol version"))?,
+        None => TypeMap::latest(),
+    };
+    parse_data_value_with_decode_limits(value, limits, &type_map)
 }
 
 /// Encode one standalone `DataValue` using the negotiated/current type map.

@@ -1055,6 +1055,7 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
   readonly raw: MTPRaw;
   #native?: NativeTransport;
   #subscriptionDisposers = new Set<Unsubscribe>();
+  readonly #connectionListeners = new Set<() => void>();
 
   readonly crypto = MTPClient.crypto;
   readonly codec = MTPClient.codec;
@@ -1121,7 +1122,8 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
       const native = new NativeTransport(runtime, name,
         (bytes) => decodeWithLimits(bytes, normalizedOptions.receiveLimits),
         (frame) => { if (nativeSdk) nativeSdk.#handleFrame(frame); },
-        (error) => emit(normalizedOptions.logger, { hint: "error", type: "Native", error: String(error) }));
+        (error) => emit(normalizedOptions.logger, { hint: "error", type: "Native", error: String(error) }),
+        () => { if (nativeSdk) nativeSdk.#connectionChanged(); });
       await native.initialize(nativeOptions({
         url: options.url, descriptor: options.descriptor,
         hostPublicKey: normalizedOptions.hostPublicKey,
@@ -1148,6 +1150,7 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
         } catch {
           // Observers must not interrupt transport state changes.
         }
+        if (sdk) sdk.#connectionChanged();
         emit(normalizedOptions.logger, {
           hint: "info",
           type: "state",
@@ -1245,6 +1248,43 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
     const version = this.raw.client.dictionary_version;
     const fingerprint = this.raw.client.dictionary_fingerprint;
     return version && fingerprint ? { version, fingerprint } : null;
+  }
+
+  /** Optional features both peers support, such as `sync/1`. Empty while disconnected. */
+  get capabilities(): readonly string[] {
+    return this.raw.client.capabilities;
+  }
+
+  get maxMessageSize(): number {
+    return this.#options.maxMessageSize ?? DEFAULT_MAX_MESSAGE_SIZE;
+  }
+
+  /** Decode a standalone value using the current connection's type map and receive limits. */
+  decodeDataValue(value: Uint8Array): MTPDataValue {
+    return decodeDataValueWithLimits(
+      value,
+      this.#options.receiveLimits ?? {},
+      this.raw.client.dictionary_version ?? undefined,
+    );
+  }
+
+  /** Observe connects and disconnects. Read `state` when called. */
+  onConnectionChange(listener: () => void): Unsubscribe {
+    const entry = () => listener();
+    this.#connectionListeners.add(entry);
+    return () => {
+      this.#connectionListeners.delete(entry);
+    };
+  }
+
+  #connectionChanged(): void {
+    for (const listener of [...this.#connectionListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        emit(this.#options.logger, { hint: "error", type: "Error", error: String(error) });
+      }
+    }
   }
 
   async #loadStoredCredentials() {
@@ -2911,6 +2951,7 @@ export class MTPClient<Registry extends MTPSchemaRegistry = MTPNoSchemas> {
     }
     this.raw.client.stop_protocol_pings();
     this.raw.client.disconnect();
+    if (this.#native) this.#connectionChanged();
   }
 
   async setBackgroundEnabled(enabled: boolean): Promise<void> {

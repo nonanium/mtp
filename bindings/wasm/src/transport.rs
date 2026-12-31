@@ -657,6 +657,7 @@ pub struct WasmTransport {
     pub(crate) sender: GenericSender<BrowserConnection>,
     pub(crate) receiver: GenericReceiver<BrowserConnection>,
     type_map: Rc<RefCell<TypeMap>>,
+    capabilities: Rc<RefCell<Vec<String>>>,
     limits: DecodeLimits,
     max_message_size: u32,
 }
@@ -819,6 +820,7 @@ impl WasmTransport {
             sender,
             receiver,
             type_map: Rc::new(RefCell::new(TypeMap::latest())),
+            capabilities: Rc::default(),
             limits,
             max_message_size: max,
         }
@@ -833,6 +835,12 @@ impl WasmTransport {
     }
     pub fn type_map(&self) -> TypeMap {
         self.type_map.borrow().clone()
+    }
+    pub fn set_capabilities(&self, capabilities: &[String]) {
+        *self.capabilities.borrow_mut() = capabilities.to_vec();
+    }
+    pub fn capabilities(&self) -> Vec<String> {
+        self.capabilities.borrow().clone()
     }
     pub fn decode_limits(&self) -> DecodeLimits {
         self.limits

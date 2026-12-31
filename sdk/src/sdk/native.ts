@@ -8,12 +8,21 @@ type Internals = {
   invoke<T>(command: string, args?: Record<string, unknown>): Promise<T>;
   transformCallback(callback: (event: { payload: unknown }) => void, once?: boolean): number;
   unregisterCallback(id: number): void;
+  metadata?: { currentWebview: { label: string } };
 };
 
 export function tauriRuntime(): Internals | undefined {
   const runtime = globalThis as typeof globalThis & { __TAURI_INTERNALS__?: Internals };
   return runtime.__TAURI_INTERNALS__;
 }
+
+type NativeDictionary = {
+  version: string;
+  fingerprint: string;
+  transportProtocol?: string;
+  capabilities?: string[];
+  clientId?: string;
+};
 
 export class NativeTransport {
   clientId: bigint | null = null;
@@ -23,6 +32,7 @@ export class NativeTransport {
   transport_protocol: string | null = null;
   dictionary_version: string | null = null;
   dictionary_fingerprint: string | null = null;
+  capabilities: string[] = [];
   readonly subscriptions = new Map<number, { type: string; handler: (frame: Raw.ParsedFrame) => void }>();
   #nextSubscription = 0;
   #callback?: number;
@@ -30,6 +40,10 @@ export class NativeTransport {
   #listening = false;
   #listenPromise?: Promise<void>;
   #generation = 0;
+  // Counts session changes, so a slow lookup cannot restore an older one.
+  #session = 0;
+  #refresh?: Promise<void>;
+  #attached = false;
   #pipeHandler: ((request: unknown) => void) | null = null;
   #attachmentId = globalThis.crypto.randomUUID();
 
@@ -39,6 +53,7 @@ export class NativeTransport {
     readonly parse: (bytes: Uint8Array) => Raw.ParsedFrame,
     readonly onFrame: (frame: Raw.ParsedFrame) => void,
     readonly report: (error: unknown) => void,
+    readonly onConnectionChange: () => void = () => {},
   ) {}
 
   async call<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
@@ -68,10 +83,16 @@ export class NativeTransport {
   private async startListening(): Promise<void> {
     if (this.#listening) return;
     const generation = this.#generation;
-    this.#callback = this.runtime.transformCallback((event) => {
-      const [name, value] = event.payload as [string, number[] | { pipeId: number; description: string }];
+    const callback = this.runtime.transformCallback((event) => {
+      if (generation !== this.#generation || !this.#attached) return;
+      const [name, value] = event.payload as [string, number[] | { connected: boolean } | { pipeId: number; description: string }];
       if (name !== this.name) return;
       try {
+        if ("connected" in value) {
+          this.#refresh = this.#sessionChanged(value.connected);
+          void this.#refresh.catch(this.report);
+          return;
+        }
         if (!Array.isArray(value)) { this.#pipeHandler?.(value); return; }
         const frame = this.parse(Uint8Array.from(value));
         this.onFrame(frame);
@@ -80,9 +101,14 @@ export class NativeTransport {
         }
       } catch (error) { this.report(error); }
     });
+    this.#callback = callback;
     try {
+      const label = this.runtime.metadata?.currentWebview.label;
       const eventId = await this.runtime.invoke<number>("plugin:event|listen", {
-        event: "mtp://event", target: { kind: "Any" }, handler: this.#callback,
+        event: "mtp://event",
+        // Tauri's Any listeners match even label-targeted emits in other webviews.
+        target: label === undefined ? { kind: "Any" } : { kind: "Webview", label },
+        handler: callback,
       });
       if (generation !== this.#generation) {
         await this.runtime.invoke("plugin:event|unlisten", { event: "mtp://event", eventId });
@@ -91,7 +117,7 @@ export class NativeTransport {
       this.#eventId = eventId;
       this.#listening = true;
     } catch (error) {
-      this.runtime.unregisterCallback(this.#callback);
+      this.runtime.unregisterCallback(callback);
       throw error;
     }
   }
@@ -99,32 +125,99 @@ export class NativeTransport {
   async connect(mode: "connect" | "unauthenticated" | "auth" | "register"): Promise<bigint> {
     const generation = this.#generation;
     const attachmentId = this.#attachmentId;
-    this.state = 0;
-    this.transport_protocol = null;
-    this.dictionary_version = null;
-    this.dictionary_fingerprint = null;
+    this.#session++;
+    this.#refresh = undefined;
+    const wasConnected = this.state === 2;
+    this.#resetConnection();
+    if (wasConnected) this.onConnectionChange();
     await this.listen();
     const connected = await this.call<boolean>("status");
     const result = connected && mode === "connect" && this.clientId != null
       ? { clientId: this.clientId.toString(), state: 2 }
       : await this.call<{ clientId: string; state: number }>("connect", { mode });
-    const dictionary = await this.call<{ version: string; fingerprint: string; transportProtocol?: string }>("dictionary_identity");
-    const compiled = compiled_dictionary_identity();
-    if (!dictionary || dictionary.version !== compiled.version || dictionary.fingerprint !== compiled.fingerprint)
-      throw new Error("Native connection dictionary does not match the WASM codec");
+    const session = this.#session;
+    const dictionary = await this.#dictionary();
     if (generation !== this.#generation) throw new Error("native view was disposed during connection");
     const clientId = BigInt(result.clientId);
-    await this.call("attach", { attachmentId });
+    const attached = this.#attached;
+    this.#attached = true;
+    let attachment;
+    try {
+      attachment = await this.call<{ dictionary: NativeDictionary | null } | null>("attach", { attachmentId });
+    } catch (error) {
+      if (!attached && generation === this.#generation) {
+        this.#attached = false;
+        this.#session++;
+        this.#resetConnection();
+      }
+      throw error;
+    }
     if (generation !== this.#generation) {
       await this.call("detach", { attachmentId });
       throw new Error("native view was disposed during attachment");
     }
-    this.clientId = clientId;
-    this.state = result.state;
+    if (session === this.#session) {
+      if (attachment?.dictionary === null) throw new Error("native connection changed during attachment");
+      this.#session++;
+      this.#adopt(attachment ? this.#verifyDictionary(attachment.dictionary) : dictionary, result.state, clientId);
+      this.onConnectionChange();
+    } else {
+      await this.#refresh;
+      if (generation !== this.#generation) throw new Error("native view was disposed during connection");
+      if (this.state !== 2) throw new Error("native connection changed during attachment");
+    }
+    return this.clientId ?? clientId;
+  }
+
+  async #dictionary(): Promise<NativeDictionary> {
+    return this.#verifyDictionary(await this.call<NativeDictionary>("dictionary_identity"));
+  }
+
+  #verifyDictionary(dictionary: NativeDictionary): NativeDictionary {
+    const compiled = compiled_dictionary_identity();
+    if (!dictionary || dictionary.version !== compiled.version || dictionary.fingerprint !== compiled.fingerprint)
+      throw new Error("Native connection dictionary does not match the WASM codec");
+    return dictionary;
+  }
+
+  #resetConnection(): void {
+    this.state = 0;
+    this.transport_protocol = null;
+    this.dictionary_version = null;
+    this.dictionary_fingerprint = null;
+    this.capabilities = [];
+  }
+
+  #adopt(dictionary: NativeDictionary, state: number, fallbackId = this.clientId): void {
+    this.clientId = dictionary.clientId === undefined ? fallbackId : BigInt(dictionary.clientId);
+    this.state = state;
     this.transport_protocol = dictionary.transportProtocol ?? null;
     this.dictionary_version = dictionary.version;
     this.dictionary_fingerprint = dictionary.fingerprint;
-    return this.clientId;
+    this.capabilities = dictionary.capabilities ?? [];
+  }
+
+  /** Follows a shared connection that another view or the background service replaced. */
+  async #sessionChanged(connected: boolean): Promise<void> {
+    const session = ++this.#session;
+    if (!connected) {
+      this.#resetConnection();
+      this.onConnectionChange();
+      return;
+    }
+    // Attaching also announces the current session, so stay connected during the lookup.
+    let dictionary;
+    try {
+      dictionary = await this.#dictionary();
+    } catch (error) {
+      if (session !== this.#session) return;
+      this.#resetConnection();
+      this.onConnectionChange();
+      throw error;
+    }
+    if (session !== this.#session) return;
+    this.#adopt(dictionary, 2);
+    this.onConnectionChange();
   }
 
   send(bytes: Uint8Array): Promise<void> { return this.call("send", { bytes: Array.from(bytes) }); }
@@ -142,12 +235,12 @@ export class NativeTransport {
   stop_protocol_pings(): void {}
   disconnect(): void {
     this.#generation += 1;
+    this.#session += 1;
     const attachmentId = this.#attachmentId;
     this.#attachmentId = globalThis.crypto.randomUUID();
-    this.state = 0;
-    this.transport_protocol = null;
-    this.dictionary_version = null;
-    this.dictionary_fingerprint = null;
+    this.#attached = false;
+    this.#refresh = undefined;
+    this.#resetConnection();
     void this.call("detach", { attachmentId }).catch(this.report);
     if (this.#eventId != null) {
       void this.runtime.invoke("plugin:event|unlisten", { event: "mtp://event", eventId: this.#eventId }).catch(this.report);

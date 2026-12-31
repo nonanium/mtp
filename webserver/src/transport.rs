@@ -200,7 +200,7 @@ pub(crate) async fn accept_transport(
     let send_pongs = host_config.send_pongs;
     #[cfg(feature = "crypto")]
     let deadline = tokio::time::Instant::now() + host_config.auth_timeout;
-    let engine = mtp_host::HandshakeEngine::new(Registry::builtin(), host_config);
+    let engine = mtp_host::HandshakeEngine::new(Registry::builtin(), host_config.clone());
     let sender = WebMtpSender::new(transport.clone(), policy.clone());
     let receiver = WebMtpReceiver::new(transport, policy.clone());
 
@@ -259,7 +259,7 @@ pub(crate) async fn accept_transport(
         Some(remote_addr),
     );
 
-    #[cfg(feature = "crypto")]
+    #[cfg(any(feature = "crypto", feature = "sync"))]
     let mut connection = connection;
     #[cfg(feature = "crypto")]
     {
@@ -277,5 +277,7 @@ pub(crate) async fn accept_transport(
     connection
         .receiver
         .set_max_message_size(policy.max_message_size);
+    #[cfg(feature = "sync")]
+    connection.start_sync(&host_config);
     Ok(connection)
 }

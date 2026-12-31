@@ -8,6 +8,7 @@ import { ObserverRegistry } from "./observer-registry.js";
 import {
   Batch,
   operations,
+  RAW_TRANSACTION,
   retryConflicts,
   type StorageTransaction,
 } from "./transaction.js";
@@ -143,11 +144,28 @@ export class MTPDatabase implements StorageTransaction {
 
   transaction<T>(work: (tx: StorageTransaction) => Promise<T>): Promise<T> {
     // Serializing locally keeps ephemeral changes invisible until the persistent commit succeeds.
+    return this.#transact(({ tx }) => work(tx));
+  }
+
+  /** @internal */
+  [RAW_TRANSACTION]<T>(
+    work: (
+      batch: Batch,
+      context: { scope: string; encryption?: StorageEncryption },
+    ) => Promise<T>,
+  ): Promise<T> {
+    return this.#transact(({ persistent }) => work(persistent, {
+      scope: this.#scope,
+      encryption: this.#encryption,
+    }));
+  }
+
+  #transact<T>(work: (batch: { persistent: Batch; tx: StorageTransaction }) => Promise<T>): Promise<T> {
     return this.#enqueue(() =>
       retryConflicts(async () => {
-        const { persistent, ephemeral, tx } = this.#begin();
-        const result = await work(tx);
-        await this.#commit(persistent, ephemeral);
+        const batch = this.#begin();
+        const result = await work(batch);
+        await this.#commit(batch.persistent, batch.ephemeral);
         return result;
       }),
     );

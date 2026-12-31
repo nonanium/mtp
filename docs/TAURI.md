@@ -80,15 +80,16 @@ Commands use `plugin:mtp|mtp_<command>`. Connection-scoped commands take `name`;
 
 - `initialize { name, options } -> { clientId: string | null, publicKeys: u8[] }`. Options include url, descriptor, pinned hostPublicKey bytes, optional imported credentials, fresh, serverCertificateHashes, maxMessageSize, authTimeoutMs, requirePq, pings and receiveLimits. Import only explicitly supplied credentials; otherwise create/load a native-held keyring. Persist pins and reject incompatible name reuse rather than ignoring options. The SDK credential name defaults to `mtp:credentials`. Repeated initialization reuses the persistent identity and authenticated connection. SDK `nativeFresh: true` or explicit `credentials: null` creates a UUID-named ephemeral identity with its own pinned host keys, independent of the default connection.
 - `connect { name, mode } -> { clientId: string, state: number }`. Modes are connect, unauthenticated, auth and register. Connect authenticates a registered identity if pinned, otherwise connects unauthenticated. Auth registers an unregistered identity. Auth/register require pinned host keys. Native enforces authTimeoutMs and cancels expired handshakes, owns protocol pings and persistence, and uses WASM ConnectionState values.
+- `dictionary_identity { name } -> { version, fingerprint, transportProtocol, capabilities, clientId }` describes the current native session, including its negotiated features.
 - `status { name } -> boolean` reports whether the named connection is connected. `stop { name }` stops the named connection without erasing credentials.
 - `clear_credentials { name }` destroys stored credentials, disconnects the identity and invalidates associated capabilities.
 - `export_credentials { name } -> { clientId: string | null, keyring: u8[], hostPublicKey: u8[] | null }` requires both export gates described above.
-- `attach` and `detach` take `{ name, attachmentId }`, with a stable UUID per SDK instance. Attach is idempotent. Detach leaves the named background session alive and does not stop other attachments.
+- `attach` and `detach` take `{ name, attachmentId }`, with a stable UUID per SDK instance. Attach is idempotent and returns `{ dictionary }`, with `null` if the session closed during attachment. Detach leaves the named background session alive and does not stop other attachments.
 - `send { name, bytes }` sends an encoded frame.
 - `set_background_enabled { enabled }` is Android-only and preserves credentials when disabled.
 - `request { name, bytes, responseType: string | null, deadlineMs } -> u8[]` matches response type, enforces native expiry and retains late-response tombstones. There is no arbitrary 300000ms cap. SDK deadlines must be positive safe integers. Send/request frames also have a 16 MiB bridge bound and configured receive limits.
 
-`mtp://event` carries `[name, frameBytes]` or pipe offers `[name, { pipeId, description }]` only to attached windows. Events contain live frames and offers, never private keys or decrypted content. Detached UI history is not replayed. Multiple SDK views/listeners can attach independently.
+`mtp://event` carries `[name, frameBytes]`, pipe offers `[name, { pipeId, description }]` or connection changes `[name, { connected }]` for attached windows. Event consumers should register for their window or webview label, not Tauri’s `Any` target. Events contain live frames, offers and connection state, never private keys or decrypted content. Detached UI history is not replayed. Multiple SDK views/listeners can attach independently. On a connection event the SDK rechecks the session dictionary and capabilities before using it again.
 
 ### Protected frames
 

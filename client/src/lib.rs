@@ -151,6 +151,7 @@ async fn select_codec(
     receiver: &mtp_native::Receiver,
     bootstrap: &TypeMap,
     offered: &[Version],
+    capabilities: &[String],
 ) -> Result<(Version, VersionedCodec), CommunicationError> {
     let selection = receiver.receive().await?;
     let bad_version = mtp_codec::CommunicationType::ErrorBadVersion.try_to_id(bootstrap);
@@ -213,7 +214,8 @@ async fn select_codec(
             "host selected a protocol version the client did not offer".into(),
         ));
     }
-    let codec = codec_for_version(&version)?;
+    let codec = codec_for_version(&version)?
+        .with_capabilities(mtp_codec::capabilities::negotiate(&selection, capabilities));
     mtp_codec::dictionary::verify_selection(&selection, codec.type_map())?;
     sender.set_type_map(codec.type_map()).await;
     receiver.set_type_map(codec.type_map()).await;
@@ -226,11 +228,12 @@ async fn send_opening(
     opening: &CommunicationValue,
     bootstrap: &TypeMap,
     offered: &[Version],
+    capabilities: &[String],
 ) -> Result<(Version, VersionedCodec), CommunicationError> {
     sender.set_type_map(bootstrap).await;
     receiver.set_type_map(bootstrap).await;
     sender.send(opening).await?;
-    select_codec(sender, receiver, bootstrap, offered).await
+    select_codec(sender, receiver, bootstrap, offered, capabilities).await
 }
 
 #[cfg(feature = "crypto")]
@@ -268,14 +271,24 @@ async fn open_authenticated(
         opening =
             opening.add_typed_default(DataType::Description, DataValue::Str(description.clone()));
     }
+    if let Some(capabilities) = mtp_codec::capabilities::encode(&config.capabilities) {
+        opening = opening.add_typed_default(DataType::PeerCapabilities, capabilities);
+    }
 
     let (opening, bootstrap, offered) = (&opening, &bootstrap, offered.as_slice());
     mtp_native::client::connect_with_bootstrap(
         &config.url,
         native_client_config(config),
         move |sender, receiver| async move {
-            let (version, codec) =
-                send_opening(&sender, &receiver, opening, bootstrap, offered).await?;
+            let (version, codec) = send_opening(
+                &sender,
+                &receiver,
+                opening,
+                bootstrap,
+                offered,
+                &config.capabilities,
+            )
+            .await?;
             let challenge = crypto::receive_verified_challenge(
                 &receiver,
                 codec.type_map(),
@@ -314,15 +327,20 @@ impl MTPClient {
         if let Some(desc) = &config.description {
             ident = ident.add_typed_default(DataType::Description, DataValue::Str(desc.clone()));
         }
+        if let Some(capabilities) = mtp_codec::capabilities::encode(&config.capabilities) {
+            ident = ident.add_typed_default(DataType::PeerCapabilities, capabilities);
+        }
 
         let (ident, bootstrap, offered) = (&ident, &bootstrap, offered.as_slice());
+        let capabilities = config.capabilities.as_slice();
         let (sender, receiver, (negotiated, codec, assigned_id)) =
             mtp_native::client::connect_with_bootstrap(
                 &config.url,
                 native_client_config(&config),
                 move |sender, receiver| async move {
                     let (negotiated, codec) =
-                        send_opening(&sender, &receiver, ident, bootstrap, offered).await?;
+                        send_opening(&sender, &receiver, ident, bootstrap, offered, capabilities)
+                            .await?;
                     let response = receiver.receive().await?;
                     let outcome = parse_handshake_response(&response, codec.type_map())?;
                     let (version, assigned_id) = match outcome {

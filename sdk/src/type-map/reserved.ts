@@ -11,3 +11,9 @@ export const RESERVED_COMMUNICATION_TYPE_IDS = Object.fromEntries(
 export const RESERVED_DATA_TYPE_IDS = Object.fromEntries(
   reserved.data.map(({ name, id }) => [name, id]),
 );
+/** Capability-gated names, excluded from the dictionary fingerprint. */
+export const NEGOTIATED_TYPES = [reserved.communication, reserved.data].map(
+  (section) => new Set(section
+    .filter((entry) => "negotiated" in entry && entry.negotiated)
+    .map(({ name }) => name)),
+);

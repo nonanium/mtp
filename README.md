@@ -16,6 +16,8 @@ Area-specific guides:
 - [Connector and version negotiation](./docs/CONNECTOR.md)
 - [Protocol reference](./docs/PROTOCOL-REFERENCE.md)
 - [Type maps](./docs/TYPE-MAP.md)
+- [Offline storage](./docs/STORAGE.md)
+- [Storage sync](./docs/SYNC.md)
 - [Error reference](./docs/ERRORS.md)
 - [Troubleshooting](./docs/TROUBLESHOOTING.md)
 - [Operations](./docs/OPERATIONS.md)
@@ -31,6 +33,7 @@ The JavaScript package is `mtp`.
 - `mtp/vite` exports the Vite integration that builds app-specific bindings.
 - `mtp/type-map` exports generated TypeScript type-name unions.
 - `mtp/storage` provides [typed offline storage](./docs/STORAGE.md) without a connection or WASM initialization.
+- `mtp/sync` copies [server-authoritative records](./docs/SYNC.md) into that storage.
 
 Use the [WASM client guide](./docs/WASM-CLIENT.md) for installation, type-map configuration, credentials, certificate pins, requests, subscriptions, pipes, and protocol pings. Use the SDK methods before raw bindings because the raw API does not provide the wrapper's validation, persistence, timeout, logging, or lifecycle handling.
 
@@ -58,7 +61,8 @@ Feature summary:
 | `files` | `mtp::files` | `.mk` keyrings and `.mpkb` public bundles; also enables `crypto` |
 | `raw` | Raw file APIs | Legacy plaintext keyring migration APIs |
 | `web-server` | `mtp::webserver` | HTTPS server with HTTP/1.1, HTTP/2, HTTP/3, and MTP over WebTransport or WebSocket |
-| `full-server` | Native host and web-server surface | `host`, `web-server`, `crypto`, and `pipes` together |
+| `sync` | `mtp::sync` | Storage hooks and protocol for [storage sync](./docs/SYNC.md) |
+| `full-server` | Native host and web-server surface | `host`, `web-server`, `crypto`, `pipes`, and `sync` together |
 | `tls` | `mtp::crypto::tls` | Development self-signed certificate generation |
 | `insecure-tls` | Lower-level transport | Development-only certificate verification bypass, gated by `MTP_INSECURE_TLS=1` |
 
@@ -71,7 +75,7 @@ guides for configuration and usage. See [Security](./docs/SECURITY.md) for secur
 
 The `mtp` facade re-exports the following modules:
 `mtp::core`, `mtp::codec`, `mtp::common`, `mtp::type_map`, `mtp::native`, `mtp::crypto`, `mtp::host`,
-`mtp::client`, `mtp::files`, and `mtp::webserver` when their features are enabled.
+`mtp::client`, `mtp::files`, `mtp::sync`, and `mtp::webserver` when their features are enabled.
 
 ### Codec
 
@@ -118,4 +122,4 @@ The type-map build script reads YAML and generates `CommunicationType` and `Data
 
 ## Examples
 
-The [`tests/fixtures/example/`](./tests/fixtures/example/) workspace contains native client, native server, key-generation, WebTransport server, and browser client examples. The example server stores its generated development certificate and host keys locally; use the certificate pin it prints when connecting the example client.
+The [`tests/fixtures/example/`](./tests/fixtures/example/) workspace contains native client, native server, key-generation, WebTransport server, browser client, and storage sync examples. `storage-sync` is a reference server on its own SQLite database. The example server stores its generated development certificate and host keys locally; use the certificate pin it prints when connecting the example client.

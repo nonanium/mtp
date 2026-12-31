@@ -17,6 +17,11 @@
       "import": "./dist/storage/index.js",
       "default": "./dist/storage/index.js"
     },
+    "./sync": {
+      "types": "./dist/sync/index.d.ts",
+      "import": "./dist/sync/index.js",
+      "default": "./dist/sync/index.js"
+    },
     "./raw": {
       "types": "./dist/raw/index.d.ts",
       "import": "./dist/raw/index.js",

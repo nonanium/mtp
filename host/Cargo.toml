@@ -10,6 +10,7 @@ mtp-pipes = { workspace = true, optional = true }
 mtp-codec = { workspace = true, features = ["registry"] }
 mtp-native = { workspace = true, features = ["host"] }
 mtp-crypto = { workspace = true, optional = true }
+mtp-sync = { workspace = true, optional = true }
 rand = "0.10"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "time", "sync"] }
@@ -18,5 +19,7 @@ tracing = "0.1"
 [features]
 
 crypto = ["dep:mtp-crypto", "mtp-codec/crypto"]
+
+sync = ["dep:mtp-sync"]
 
 pipes = ["dep:mtp-pipes", "mtp-common/pipes", "mtp-native/pipes"]

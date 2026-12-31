@@ -188,6 +188,19 @@ impl WasmClient {
         )
     }
 
+    /// Optional features both peers agreed on, empty while disconnected.
+    #[wasm_bindgen(getter)]
+    pub fn capabilities(&self) -> Vec<String> {
+        if self.state.get() != ConnectionState::Connected {
+            return Vec::new();
+        }
+        self.transport
+            .borrow()
+            .as_ref()
+            .map(WasmTransport::capabilities)
+            .unwrap_or_default()
+    }
+
     /// Apply one decoder policy to frames received by this raw WASM client.
     /// The high-level SDK calls this before authentication so handshake,
     /// transport, and protected opening share the same policy input.

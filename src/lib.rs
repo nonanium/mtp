@@ -12,6 +12,9 @@ pub use mtp_native as native;
 #[cfg(feature = "crypto")]
 pub use mtp_crypto as crypto;
 
+#[cfg(feature = "sync")]
+pub use mtp_sync as sync;
+
 #[cfg(any(feature = "host", feature = "web-server"))]
 pub use mtp_host as host;
 

@@ -11,6 +11,7 @@ import {
   RESERVED_DATA_TYPES,
   RESERVED_COMMUNICATION_TYPE_IDS,
   RESERVED_DATA_TYPE_IDS,
+  NEGOTIATED_TYPES,
 } from "../type-map/reserved.js";
 
 export interface MTPVitePluginOptions {
@@ -273,7 +274,8 @@ export function dictionaryFingerprint(version: string, map: { CommunicationTypes
     [1, RESERVED_COMMUNICATION_TYPE_IDS, map.CommunicationTypes],
     [2, RESERVED_DATA_TYPE_IDS, map.DataTypes],
   ] as const) {
-    const entries = Object.entries({ ...reserved, ...application }).sort(([a], [b]) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
+    const fingerprinted = Object.fromEntries(Object.entries(reserved).filter(([name]) => !NEGOTIATED_TYPES[tag - 1].has(name)));
+    const entries = Object.entries({ ...fingerprinted, ...application }).sort(([a], [b]) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
     const header = Buffer.alloc(5);
     header.writeUInt8(tag);
     header.writeUInt32BE(entries.length, 1);
