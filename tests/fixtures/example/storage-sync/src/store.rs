@@ -117,9 +117,15 @@ impl Store {
         .expect("database task panicked")
     }
 
-    /// Let everyone use a scope if this database has never been used.
+    /// Let everyone use a scope of a new database. Later starts keep its access rules.
     pub(crate) async fn open_to_everyone(&self, scope: &'static str) -> rusqlite::Result<()> {
         self.transaction(move |transaction| {
+            let version: i64 =
+                transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            if version > 0 {
+                return Ok(());
+            }
+            transaction.execute_batch("PRAGMA user_version = 1")?;
             transaction.execute(
                 "INSERT INTO access (scope, client_id, generation)
                  SELECT ?1, ?2, '1'

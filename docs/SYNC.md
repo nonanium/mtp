@@ -134,8 +134,9 @@ By default the last commit on the server wins. Declare `rejectOutdated: true` to
 refuse a write if the record changed on the server after the state this device
 had. Several queued writes to one record do not conflict with each other.
 
-Writes need the [Web Locks API](https://developer.mozilla.org/docs/Web/API/Web_Locks_API)
-and a server that offers `sync-write/1`. Until then they stay queued.
+Writes stay queued until the server offers `sync-write/1`. Scopes with writable
+values also need the [Web Locks API](https://developer.mozilla.org/docs/Web/API/Web_Locks_API),
+which every browser with WebTransport has. Without it, their first use throws.
 
 ## Logout and identity changes
 
