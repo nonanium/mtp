@@ -1,15 +1,10 @@
 import type { MTPSchemaOutput } from "../schema.js";
 import type {
   StorageAdapter,
-  StorageCommit,
   StorageQuery,
   StorageRange,
 } from "./adapter.js";
-import {
-  CACHE_INDEX,
-  type Definition,
-  type StorageEncryption,
-} from "./definition.js";
+import type { Definition, StorageEncryption } from "./definition.js";
 import { IndexedDBAdapter } from "./indexeddb.js";
 import { MemoryAdapter } from "./memory.js";
 import type { StorageObservable } from "./observable.js";
@@ -184,34 +179,17 @@ export class MTPDatabase implements StorageTransaction {
         const batch = this.#begin();
         const result = await work(batch);
         await this.#commit(batch.persistent, batch.ephemeral);
-        // The write is committed, so a failed eviction only waits for the next one.
-        await this.#evict(batch.persistent.limits).catch(() => {});
         return result;
       }),
     );
   }
 
-  async #evict(limits: ReadonlyMap<string, number>): Promise<void> {
-    for (const [type, keep] of limits)
-      await this.#removeCache((adapter) =>
-        adapter.evictCache!(this.#scope, type, CACHE_INDEX, keep),
-      );
-  }
-
-  #removeCache(
-    remove: (adapter: StorageAdapter) => Promise<StorageCommit | null | void>,
-  ): Promise<void> {
+  clearCache() {
     const apply = async () => {
-      const commit = await remove(this.#adapter);
+      const commit = await this.#adapter.clearCache(this.#scope);
       if (commit !== null) this.#observers.report(commit || undefined);
     };
-    return this.#trackCommit(apply());
-  }
-
-  clearCache() {
-    return this.#enqueue(() =>
-      this.#removeCache((adapter) => adapter.clearCache(this.#scope)),
-    );
+    return this.#enqueue(() => this.#trackCommit(apply()));
   }
 
   async close() {

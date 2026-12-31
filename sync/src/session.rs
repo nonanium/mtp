@@ -1,5 +1,5 @@
 use crate::hooks::{
-    Access, Acknowledgement, ChangeRequest, LogBounds, Peer, RecordState, Revision,
+    Access, Acknowledgement, ChangeRequest, LogBounds, LoggedState, Peer, Revision,
     SnapshotRequest, SnapshotState, SyncStore, WriteAction, WriteOutcome, WriteRequest,
 };
 use crate::server::Inner;
@@ -169,6 +169,13 @@ fn check_bounds(bounds: LogBounds) -> Result<LogBounds, Failure> {
 /// Whether every change after a revision can still be read.
 fn continues(bounds: LogBounds, after: Revision) -> bool {
     after <= bounds.head && after + 1 >= bounds.oldest
+}
+
+fn check_record_revision(value: Revision, head: Revision) -> Result<(), Failure> {
+    if value == 0 || value > head {
+        return Err(corrupt("a record has an invalid revision"));
+    }
+    Ok(())
 }
 
 /// Fill a page up to its byte budget. The first record always fits.
@@ -559,8 +566,14 @@ impl<S: SyncStore> Session<S> {
                 return Err(corrupt("snapshot contains a type that was not requested"));
             }
             let state = match record.state {
-                SnapshotState::Present(value) => RecordState::Upsert(value),
-                SnapshotState::Pruned => RecordState::Pruned,
+                SnapshotState::Present(value, revision) => {
+                    check_record_revision(revision, page.revision)?;
+                    LoggedState::Upsert(value, revision)
+                }
+                SnapshotState::Pruned(revision) => {
+                    check_record_revision(revision, page.revision)?;
+                    LoggedState::Pruned(revision)
+                }
             };
             if !wire::valid_key(&position.1) {
                 return Err(corrupt("invalid snapshot key"));
@@ -635,6 +648,12 @@ impl<S: SyncStore> Session<S> {
                 if !wire::valid_key(&change.key) {
                     return Err(corrupt("invalid change key"));
                 }
+                let revision = match &change.state {
+                    LoggedState::Upsert(_, revision)
+                    | LoggedState::Deleted(revision)
+                    | LoggedState::Pruned(revision) => *revision,
+                };
+                check_record_revision(revision, bounds.head)?;
                 let (value, size) = wire::record(
                     change.data_type,
                     change.key,

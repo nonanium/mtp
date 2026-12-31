@@ -86,8 +86,8 @@ because reused revisions cannot be detected.
    first, but access can change before your transaction starts.
 2. Look up `request.mutation` in the scope. If it is stored, return
    `Applied` with the revision stored next to it and change nothing.
-3. If `request.base` is set and the record changed after that revision, return
-   `Conflict`. Keep the last revision per record for this, including deleted
+3. If `request.base` is set and the record was set or deleted after that
+   revision, return `Conflict`. Keep that revision per record, including deleted
    ones, because the log can be compacted.
 4. Validate the value. Return `Rejected` with a reason to refuse it for good.
 5. Apply the change with `record_change` and store the mutation ID with its
@@ -108,6 +108,12 @@ shows a complete hook.
 
 `Deleted` removes the record from clients. `Pruned` means that the server dropped
 its copy after delivery, and clients keep theirs.
+
+`changes` and `snapshot` return `Pruned` with the revision that recorded the
+dropped value, not the one that pruned it. A client that never received that
+value cannot get it anymore. It keeps its older copy and shows it as `cached`,
+never as `synced`. To avoid that, prune only what every replica acknowledged.
+Pruning is not a change to the value, so it must not outdate a write's `base`.
 
 **A snapshot must return a `Pruned` marker for every pruned record that was not
 deleted.** A record missing from a snapshot counts as deleted. Keep the address
@@ -176,7 +182,9 @@ with `clearSync(db, scope)`, see [Logout](#logout-and-identity-changes). Await `
   longer listed stay until `clearSync`.
 - `db.set` and `db.delete` on a synced definition stay local. Such records are
   overwritten by a synced record with the same address, but never deleted by sync.
-  Do not use these methods on an address with an unsettled `room.set` or `room.delete`.
+  An edit on top of an unsettled `room.set` or `room.delete` stays when that write
+  is applied, rejected or discarded. A later `room.set`, `room.delete`, or
+  synced value can replace it.
 - A fallback snapshot is applied page by page. Records deleted meanwhile
   disappear when it completes.
 - Several tabs can sync the same scope into one database.
@@ -215,8 +223,8 @@ keeps its ID for every attempt, so a lost response cannot apply it twice.
 
 | State | Meaning |
 | --- | --- |
-| `cached` | The copy may be outdated, or was only written locally. |
-| `pending` | A write is shown that the server has not settled. |
+| `cached` | The copy is or may be outdated, or was only written locally. |
+| `pending` | A write to the record has not settled, even if a local edit is shown. |
 | `synced` | The copy is current. |
 | `rejected` | A write was rejected and waits for your decision. |
 
@@ -226,7 +234,7 @@ keeps its ID for every attempt, so a lost response cannot apply it twice.
 | --- | --- |
 | `pending` | Waiting to be sent or confirmed. |
 | `blocked` | It cannot be sent. Later writes of the scope wait behind it. |
-| `rejected` | The server refused it, and the record shows the server's value again. |
+| `rejected` | The server refused it. If no later write or local edit is shown, the record returns to the server's value. |
 
 Blocked and rejected writes have an `error` and stay stored, also across
 restarts, until you call `room.retry(id)` or `room.discard(id)`. Retrying a
@@ -338,8 +346,10 @@ client. Receivers ignore trailing elements.
 | `changed` (notification) | head |
 | `ended` (notification) | reason |
 
-A record is `[type, key, value]`. The value is the serialized `DataValue` as
-bytes, null for a deleted record, or the string `pruned`.
+A record is `[type, key, value, revision]`. The value is the serialized
+`DataValue` as bytes, null for a deleted record, or the string `pruned`. The revision is
+when the value was set or the record was deleted, not when it was pruned or read.
+A pruned value without a revision (from an older server) is treated as unknown.
 
 Reasons are `unauthorized`, `identity_changed`, `snapshot_required`,
 `invalid_request`, `unknown_subscription`, `retryable` and `capacity`.

@@ -8,18 +8,21 @@ import {
 import { equal } from "../storage/equal.js";
 import {
   RAW_TRANSACTION,
-  SYNC_INDEX,
   type Batch,
 } from "../storage/transaction.js";
 import {
   hasUnsettledWrites,
+  keepPruned,
   notePruned,
   readServerRecord,
   refreshRecords,
   removeServerRecord,
+  REVISION_INDEX,
   saveServerRecord,
   serverType,
   settleWrites,
+  SYNC_INDEX,
+  valueRevision,
   unsettledWrites,
 } from "./overlay.js";
 import { readQueue, readState, removeWrite } from "./queue.js";
@@ -52,6 +55,8 @@ export interface SyncRecord {
   type: string;
   key: string;
   change: { value: unknown } | "deleted" | "pruned";
+  // Revision of the value, or of the one that was pruned.
+  revision: number;
 }
 
 /** Clearing would lose writes that the server has not confirmed. */
@@ -205,7 +210,7 @@ export async function commitState(
       ),
     );
 
-    for (const { type, key, change } of records) {
+    for (const { type, key, change, revision } of records) {
       const target = existing.get(JSON.stringify([type, key]))!;
       const { record: current, writes } = target;
       const overlaid = writes.length > 0;
@@ -216,7 +221,17 @@ export async function commitState(
       const address = context(owner, definition, key);
       if (current && current.version > address.version)
         throw new Error(`Newer storage version for ${type}`);
-      notePruned(batch, writes, change === "pruned" ? marker : undefined);
+      // A later snapshot page or projected change may already have delivered a newer value.
+      if (
+        current?.indexes[SYNC_INDEX] === marker &&
+        revision > 0 && valueRevision(current) > revision
+      )
+        continue;
+      notePruned(
+        batch,
+        writes,
+        change === "pruned" ? { marker, revision } : undefined,
+      );
 
       if (typeof change === "object") {
         const { record } = await encode(
@@ -226,8 +241,9 @@ export async function commitState(
           encryption,
         );
         record.indexes[SYNC_INDEX] = marker;
+        record.indexes[REVISION_INDEX] = String(revision);
         if (overlaid) saveServerRecord(batch, record, true);
-        else batch.put(definition, record);
+        else batch.stage(record);
         target.record = record;
         continue;
       }
@@ -238,16 +254,13 @@ export async function commitState(
         removeServerRecord(batch, type, key, overlaid);
         target.record = undefined;
       } else {
-        const record = {
-          ...current,
-          indexes: { ...current.indexes, [SYNC_INDEX]: marker },
-        };
+        const record = keepPruned(current, marker, revision);
         saveServerRecord(batch, record, overlaid);
         target.record = record;
       }
     }
 
-    if (overlays) await settleWrites(batch, scope, next.revision, next.epoch);
+    if (overlays) await settleWrites(batch, scope, next);
     check();
     if (expected !== next) batch.stage(metadata(STATE_TYPE, scope, next));
   });
@@ -299,7 +312,7 @@ export async function finishSnapshot(
       // Types no longer synced were not listed, so their records may only be pruned.
       const swept = await sweep(batch, state.types, ranges);
       if (swept) {
-        await settleWrites(batch, scope, next.revision, next.epoch);
+        await settleWrites(batch, scope, next);
         batch.stage(metadata(STATE_TYPE, scope, next));
       }
       check();
@@ -322,7 +335,7 @@ async function clearStep(
         throw new PendingWritesError(scope);
   }
 
-  // Without writes, every remaining record of the scope carries its marker.
+  // Without writes, every remaining record the scope delivered carries its marker.
   const writes = await readQueue(batch, scope, SWEEP_RECORDS);
   for (const row of writes) removeWrite(batch, row);
   await refreshRecords(batch, writes);
@@ -377,7 +390,12 @@ export async function clearSync(
           snapshot: null,
         };
         return {
-          cleared: await clearStep(batch, scope, target, discardWrites || target.clearing === true),
+          cleared: await clearStep(
+            batch,
+            scope,
+            target,
+            discardWrites || target.clearing === true,
+          ),
           current: target.replica,
         };
       },

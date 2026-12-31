@@ -2,9 +2,9 @@
 
 use mtp::codec::DataValue;
 use mtp::sync::{
-    Access, Acknowledgement, Change, ChangePage, ChangeRequest, LogBounds, LoggedChange, Peer,
-    RecordChange, RecordState, Revision, SnapshotPage, SnapshotRequest, SnapshotState,
-    StoredRecord, SyncStore, WriteAction, WriteOutcome, WriteRequest,
+    Access, Acknowledgement, Change, ChangePage, ChangeRequest, LogBounds, LoggedChange,
+    LoggedState, Peer, RecordChange, RecordState, Revision, SnapshotPage, SnapshotRequest,
+    SnapshotState, StoredRecord, SyncStore, WriteAction, WriteOutcome, WriteRequest,
 };
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
@@ -47,8 +47,8 @@ const SCHEMA: &str = "
         PRIMARY KEY (scope, revision)
     ) WITHOUT ROWID;
 
-    -- The last change of every record, including deleted ones. Unlike the log,
-    -- it is never compacted, so outdated writes stay detectable.
+    -- The last time every record was set or deleted. Unlike the log, it is never
+    -- compacted, so outdated writes and missed values stay detectable.
     CREATE TABLE IF NOT EXISTS revisions (
         scope TEXT NOT NULL,
         type TEXT NOT NULL,
@@ -236,6 +236,7 @@ impl RecordChange<&Transaction<'_>> for Store {
             state,
         } = change;
 
+        let pruned = matches!(state, RecordState::Pruned);
         match state {
             RecordState::Upsert(value) => {
                 let bytes = value
@@ -272,10 +273,14 @@ impl RecordChange<&Transaction<'_>> for Store {
             "INSERT INTO changes (scope, revision, type, key) VALUES (?1, ?2, ?3, ?4)",
             params![scope, head, data_type, key],
         )?;
-        transaction.execute(
-            "INSERT OR REPLACE INTO revisions (scope, type, key, revision) VALUES (?1, ?2, ?3, ?4)",
-            params![scope, data_type, key, head],
-        )?;
+        // Pruning does not change what the record's value is.
+        if !pruned {
+            transaction.execute(
+                "INSERT OR REPLACE INTO revisions (scope, type, key, revision)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![scope, data_type, key, head],
+            )?;
+        }
         Ok(head.cast_unsigned())
     }
 }
@@ -300,9 +305,12 @@ impl SyncStore for Store {
         self.transaction(move |transaction| {
             let mut statement = transaction.prepare_cached(
                 "SELECT changes.revision, changes.type, changes.key,
-                        records.key IS NOT NULL, records.value
-                 FROM changes LEFT JOIN records USING (scope, type, key)
-                 WHERE scope = ?1 AND revision > ?2 ORDER BY revision LIMIT ?3",
+                        records.key IS NOT NULL, records.value, revisions.revision
+                 FROM changes
+                 LEFT JOIN records USING (scope, type, key)
+                 LEFT JOIN revisions USING (scope, type, key)
+                 WHERE changes.scope = ?1 AND changes.revision > ?2
+                 ORDER BY changes.revision LIMIT ?3",
             )?;
             let mut rows = statement.query(params![
                 request.scope,
@@ -316,14 +324,17 @@ impl SyncStore for Store {
                 let exists: bool = row.get(3)?;
                 let value: Option<Vec<u8>> = row.get(4)?;
                 size += value.as_ref().map_or(0, Vec::len);
+                let logged = row.get::<_, i64>(0)?;
+                let value_revision = row.get::<_, Option<i64>>(5)?.unwrap_or(logged);
+                let value_revision = value_revision.cast_unsigned();
                 changes.push(LoggedChange {
-                    revision: row.get::<_, i64>(0)?.cast_unsigned(),
+                    revision: logged.cast_unsigned(),
                     data_type: row.get(1)?,
                     key: row.get(2)?,
                     state: match (exists, value) {
-                        (false, _) => RecordState::Deleted,
-                        (true, None) => RecordState::Pruned,
-                        (true, Some(value)) => RecordState::Upsert(decode(&value)?),
+                        (false, _) => LoggedState::Deleted(value_revision),
+                        (true, None) => LoggedState::Pruned(value_revision),
+                        (true, Some(value)) => LoggedState::Upsert(decode(&value)?, value_revision),
                     },
                 });
                 if size >= request.max_bytes {
@@ -344,7 +355,8 @@ impl SyncStore for Store {
             let types = vec!["?"; request.types.len()].join(", ");
             let (after_type, after_key) = request.after.unwrap_or_default();
             let mut statement = transaction.prepare_cached(&format!(
-                "SELECT type, key, value FROM records
+                "SELECT type, key, value, revision
+                 FROM records JOIN revisions USING (scope, type, key)
                  WHERE scope = ? AND (type, key) > (?, ?) AND type IN ({types})
                  ORDER BY type, key"
             ))?;
@@ -364,12 +376,13 @@ impl SyncStore for Store {
                 }
                 let value: Option<Vec<u8>> = row.get(2)?;
                 size += value.as_ref().map_or(0, Vec::len);
+                let value_revision = row.get::<_, i64>(3)?.cast_unsigned();
                 records.push(StoredRecord {
                     data_type: row.get(0)?,
                     key: row.get(1)?,
                     state: match value {
-                        Some(value) => SnapshotState::Present(decode(&value)?),
-                        None => SnapshotState::Pruned,
+                        Some(value) => SnapshotState::Present(decode(&value)?, value_revision),
+                        None => SnapshotState::Pruned(value_revision),
                     },
                 });
             }

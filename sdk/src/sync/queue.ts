@@ -45,8 +45,8 @@ export interface StoredWrite {
   revision?: number;
   // Why it was rejected, or why a pending write cannot be sent.
   error?: string;
-  // Marker for keeping this value because the server already pruned its copy.
-  pruned?: string;
+  // The revision of the value the server pruned in this snapshot epoch.
+  pruned?: { marker: string; revision: number };
 }
 
 /** A write and its position in the queue. */

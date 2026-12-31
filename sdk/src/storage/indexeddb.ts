@@ -47,18 +47,51 @@ export class IndexedDBAdapter implements StorageAdapter {
   ): Promise<{ revision: number; records: StoredRecord[] }> {
     // Opening is asynchronous, so later caller mutations must not affect the query.
     query = { ...query };
+    const { revision, found } = await this.#select(scope, query, (source, range) =>
+      result<Row[]>(source.getAll(range, limit)),
+    );
+    const records = (found ?? []).map(({ record }) => record);
+    return {
+      revision,
+      records:
+        query.key === undefined
+          ? records
+          : records.filter((record) => matches(record, query)),
+    };
+  }
 
+  async count(
+    scope: string,
+    query: StorageQuery,
+  ): Promise<{ revision: number; count: number }> {
+    // A single key can still be excluded by the other filters.
+    if (query.key !== undefined) {
+      const { revision, records } = await this.read(scope, query);
+      return { revision, count: records.length };
+    }
+    const { revision, found } = await this.#select(
+      scope,
+      { ...query },
+      (source, range) => result(source.count(range)),
+    );
+    return { revision, count: found ?? 0 };
+  }
+
+  /** Runs a request on the query's range, unless nothing can match. */
+  #select<T>(
+    scope: string,
+    query: StorageQuery,
+    request: (source: IDBObjectStore | IDBIndex, range: IDBKeyRange) => Promise<T>,
+  ): Promise<{ revision: number; found?: T }> {
     return this.#transaction("readonly", async (transaction) => {
       const store = transaction.objectStore(RECORDS);
       const revision = result<number | undefined>(
         transaction.objectStore(REVISIONS).get(scope),
       );
-      let rows: Promise<Row[]> | undefined;
+      let found: Promise<T> | undefined;
 
       if (query.key !== undefined) {
-        rows = result<Row[]>(store.getAll([scope, query.type, query.key])).then(
-          (found) => found.filter(({ record }) => matches(record, query)),
-        );
+        found = request(store, IDBKeyRange.only([scope, query.type, query.key]));
       } else {
         const bounds = rangeBounds(query);
 
@@ -73,20 +106,15 @@ export class IndexedDBAdapter implements StorageAdapter {
             false,
             true,
           );
-          rows = result<Row[]>(
-            (query.index === undefined ? store : store.index(BY_INDEX)).getAll(
-              range,
-              limit,
-            ),
+          found = request(
+            query.index === undefined ? store : store.index(BY_INDEX),
+            range,
           );
         }
       }
 
-      const [current, found] = await Promise.all([revision, rows]);
-      return {
-        revision: current ?? 0,
-        records: (found ?? []).map(({ record }) => record),
-      };
+      const [current, value] = await Promise.all([revision, found]);
+      return { revision: current ?? 0, found: value };
     });
   }
 
@@ -128,7 +156,7 @@ export class IndexedDBAdapter implements StorageAdapter {
         return true;
       },
       // Flush durable writes to disk before reporting success.
-      batch.some((change) => "delete" in change || change.class === "durable")
+      batch.some((change) => change.class !== "cache")
         ? "strict"
         : "default",
     );
@@ -142,42 +170,12 @@ export class IndexedDBAdapter implements StorageAdapter {
     return committed;
   }
 
-  clearCache(scope: string): Promise<StorageCommit | null> {
-    return this.#removeCache(
-      scope,
-      async (store) =>
-        (await result(
-          store.index(BY_CLASS).getAllKeys([scope, "cache"]),
-        )) as RecordKey[],
-    );
-  }
-
-  evictCache(
-    scope: string,
-    type: string,
-    index: string,
-    keep: number,
-  ): Promise<StorageCommit | null> {
-    return this.#removeCache(scope, async (store) => {
-      const range = IDBKeyRange.bound([scope, type, index], [scope, type, index, []]);
-      const excess = (await result(store.index(BY_INDEX).count(range))) - keep;
-      if (excess <= 0) return [];
-      const rows: Row[] = await result(
-        store.index(BY_INDEX).getAll(range, excess),
-      );
-      return rows
-        .filter(({ record }) => record.class === "cache")
-        .map(({ record }) => [scope, type, record.key]);
-    });
-  }
-
-  async #removeCache(
-    scope: string,
-    select: (store: IDBObjectStore) => Promise<RecordKey[]>,
-  ): Promise<StorageCommit | null> {
+  async clearCache(scope: string): Promise<StorageCommit | null> {
     const commit = await this.#transaction("readwrite", async (transaction) => {
       const store = transaction.objectStore(RECORDS);
-      const keys = await select(store);
+      const keys = (await result(
+        store.index(BY_CLASS).getAllKeys([scope, "cache"]),
+      )) as RecordKey[];
       if (keys.length === 0) return null;
 
       for (const key of keys) store.delete(key);

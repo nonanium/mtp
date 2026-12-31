@@ -60,8 +60,8 @@ Each store owns its adapter and closes it on `close()`.
   request strict durability. Quota errors reject rather than discarding data.
 - `class: "cache"`: `await db.clearCache()` removes only cache rows in this scope.
   A collection's `maxRecords` evicts the records that were stored longest ago
-  once it holds more. Records stored before the limit existed only count after
-  they are written again.
+  in the same commit that exceeds it. A local edit over a pending sync write
+  counts again when the last write to that record settles.
 - `class: "ephemeral"`: private to one store in memory, never written to disk.
 
 Neither removes durable data or a [pending client write](./SYNC.md#client-writes),

@@ -7,9 +7,14 @@ import type {
   StoredRecord,
 } from "./adapter.js";
 import {
+  CACHE_INDEX,
   context,
   decode,
   encode,
+  isPinnedDeletion,
+  PENDING_INDEX,
+  pinEdit,
+  pinnedDeletion,
   type Definition,
   type StorageContext,
   type StorageEncryption,
@@ -59,8 +64,8 @@ export async function retryConflicts<T>(attempt: () => Promise<T>): Promise<T> {
 export class Batch {
   revision?: number;
   readonly changes = new Map<string, StorageChange>();
-  // Cache limits of the types written, to enforce after the commit.
-  readonly limits = new Map<string, number>();
+  // Cache limits of the types written, to enforce in the same commit.
+  readonly #limits = new Map<string, number>();
 
   constructor(
     private readonly adapter: StorageAdapter,
@@ -68,28 +73,21 @@ export class Batch {
   ) {}
 
   stage(change: StorageChange) {
+    if (
+      !("delete" in change) && change.class === "cache" &&
+      change.cacheLimit !== undefined
+    ) this.#limits.set(change.type, change.cacheLimit);
     this.changes.set(JSON.stringify([change.type, change.key]), change);
   }
 
-  /** Stages a record under its definition's cache limit. */
-  put({ type, maxRecords }: Definition, record: StoredRecord) {
-    if (maxRecords !== undefined) {
-      if (!this.adapter.evictCache)
-        throw new Error("The storage adapter does not support cache limits");
-      this.limits.set(type, maxRecords);
-    }
-    this.stage(record);
-  }
-
-  // A limit applies before staged changes, so do not combine it with changes to the same rows.
+  // Limited reads fetch that many stored rows before overlaying the staged changes.
   async read(query: StorageQuery, limit?: number) {
     const { revision, records } = await this.adapter.read(
       this.scope,
       query,
       limit,
     );
-    this.revision ??= revision;
-    if (this.revision !== revision) throw new Conflict();
+    this.#expect(revision);
     if (!this.changes.size) return records;
 
     const result = new Map(records.map((record) => [record.key, record]));
@@ -100,6 +98,50 @@ export class Batch {
       else result.delete(change.key);
     }
     return [...result.values()].sort((a, b) => compareRecords(a, b, query));
+  }
+
+  #expect(revision: number): void {
+    this.revision ??= revision;
+    if (this.revision !== revision) throw new Conflict();
+  }
+
+  /** Stages the removal of the oldest cache records beyond each limit. */
+  async #evict(): Promise<void> {
+    for (const [type, keep] of this.#limits) {
+      const query = { type, index: CACHE_INDEX };
+      if (!this.adapter.count) {
+        const cache = (await this.read(query)).filter((row) => row.class === "cache");
+        for (const { key } of cache.slice(0, Math.max(0, cache.length - keep)))
+          this.stage({ type, key, delete: true, class: "cache" });
+        continue;
+      }
+
+      const staged = [...this.changes.values()].filter(
+        (change) => change.type === type,
+      );
+      const { revision, count } = await this.adapter.count(this.scope, query);
+      this.#expect(revision);
+
+      const added = staged.filter((change) => matches(change, query)).length;
+      if (count + added <= keep) continue;
+
+      // Staged changes can replace records that were already counted.
+      const replaced = await Promise.all(
+        staged.map(async ({ key }) => {
+          const stored = await this.adapter.read(this.scope, { ...query, key });
+          this.#expect(stored.revision);
+          return stored.records.length;
+        }),
+      );
+      const excess =
+        count + added - replaced.reduce((sum, n) => sum + n, 0) - keep;
+      if (excess <= 0) continue;
+
+      const oldest = await this.read(query, excess + staged.length);
+      const cache = oldest.filter((row) => row.class === "cache");
+      for (const { key } of cache.slice(0, excess))
+        this.stage({ type, key, delete: true, class: "cache" });
+    }
   }
 
   async check(): Promise<void> {
@@ -117,14 +159,12 @@ export class Batch {
   // Returns nothing when there were no changes to apply.
   async commit(): Promise<StorageCommit | undefined> {
     if (this.revision === undefined) return;
+    await this.#evict();
     const changes = [...this.changes.values()];
     await this.#apply(changes);
     if (changes.length) return { revision: this.revision + 1, changes };
   }
 }
-
-/** Index that marks synced records with their sync scope and snapshot. */
-export const SYNC_INDEX = "\0sync";
 
 /** Opens a transaction on raw persistent records for `mtp/sync`. */
 export const RAW_TRANSACTION = Symbol("raw transaction");
@@ -153,12 +193,15 @@ export function operations(
     target: Batch,
     { type, key, version }: StorageContext,
     encrypted: boolean,
-  ) {
+  ): Promise<StoredRecord | undefined> {
     const [existing] = await target.read({ type, key });
     if (existing && existing.version > version)
       throw new Error(`Newer storage version for ${type}`);
-    if (existing?.version === version && existing.encrypted !== encrypted)
-      throw new Error(`Encryption mismatch for ${type}`);
+    if (
+      existing?.version === version && !isPinnedDeletion(existing) &&
+      existing.encrypted !== encrypted
+    ) throw new Error(`Encryption mismatch for ${type}`);
+    return existing;
   }
 
   return {
@@ -166,7 +209,7 @@ export function operations(
       const key = d.kind === "variable" ? "" : keys[0]!;
       context(scope, d, key);
       const [record] = await batch(d).read({ type: d.type, key });
-      if (record) {
+      if (record && !isPinnedDeletion(record)) {
         const decoded = await load(d, record);
         if ("record" in decoded) batch(d).stage(decoded.record);
         return decoded.output;
@@ -179,15 +222,22 @@ export function operations(
       const address = context(scope, d, key);
       const target = batch(d);
       const { record } = await encode(d, address, args.at(-1), encryption);
-      await writable(target, address, record.encrypted);
-      target.put(d, record);
+      const existing = await writable(target, address, record.encrypted);
+      const pending =
+        existing !== undefined &&
+        Object.hasOwn(existing.indexes, PENDING_INDEX);
+      target.stage(pending ? pinEdit(record) : record);
     },
     async delete(d, ...keys) {
       const key = d.kind === "variable" ? "" : keys[0]!;
       const address = context(scope, d, key);
       const target = batch(d);
-      await writable(target, address, d.encrypted ?? false);
-      target.stage({ type: address.type, key, delete: true });
+      const existing = await writable(target, address, d.encrypted ?? false);
+      target.stage(
+        existing && Object.hasOwn(existing.indexes, PENDING_INDEX)
+          ? pinnedDeletion(address.type, key, true)
+          : { type: address.type, key, delete: true },
+      );
     },
     async scan(d, options = {}) {
       const { type, version } = context(scope, d, "");
@@ -205,7 +255,8 @@ export function operations(
 
       // Old projections cannot tell us which rows match the new index.
       const reindex = query.index !== undefined && version > 1;
-      let rows = await target.read(reindex ? { type } : query);
+      let rows = (await target.read(reindex ? { type } : query))
+        .filter((record) => !isPinnedDeletion(record));
       if (reindex) {
         for (const record of rows) {
           if (record.version === version) continue;

@@ -44,6 +44,17 @@ pub struct Change {
     pub state: RecordState,
 }
 
+/// The state of a logged change.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoggedState {
+    /// A value and the revision at which it was set.
+    Upsert(DataValue, Revision),
+    /// The revision at which the record was deleted.
+    Deleted(Revision),
+    /// The revision at which the pruned value was set.
+    Pruned(Revision),
+}
+
 /// A change read back from the log.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LoggedChange {
@@ -51,7 +62,7 @@ pub struct LoggedChange {
     pub data_type: String,
     pub key: String,
     /// Either the state at `revision` or the record's current state.
-    pub state: RecordState,
+    pub state: LoggedState,
 }
 
 /// Revisions that are still readable from a scope's log.
@@ -99,10 +110,10 @@ pub struct SnapshotRequest {
 /// The state of a record that still exists.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SnapshotState {
-    Present(DataValue),
-    /// The server dropped its copy after delivery. Omitting the record instead
-    /// tells clients that it was deleted.
-    Pruned,
+    Present(DataValue, Revision),
+    /// The server dropped its copy of the value recorded at this revision.
+    /// Omitting the record instead tells clients that it was deleted.
+    Pruned(Revision),
 }
 
 #[derive(Clone, Debug, PartialEq)]

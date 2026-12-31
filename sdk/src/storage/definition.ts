@@ -45,6 +45,34 @@ export type Definition<S extends MTPSchema = MTPSchema<any, any>> =
 export const CACHE_INDEX = "\0cache";
 /** Marks records that show a client write the server has not settled yet. */
 export const PENDING_INDEX = "\0pending";
+/** Marks a local edit made on top of a pending write, with its cache position if it has one. */
+const EDIT_INDEX = "\0edit";
+const DELETED_INDEX = "\0deleted";
+
+/** Keeps optimistic and local deletes distinct from a missing row. */
+export function pinnedDeletion(
+  type: string,
+  key: string,
+  edited = false,
+): StoredRecord {
+  return {
+    type,
+    key,
+    version: 1,
+    class: "durable",
+    encrypted: false,
+    value: null,
+    indexes: {
+      [PENDING_INDEX]: "",
+      [DELETED_INDEX]: "",
+      ...(edited ? { [EDIT_INDEX]: "" } : {}),
+    },
+  };
+}
+
+export function isPinnedDeletion({ indexes }: StoredRecord): boolean {
+  return Object.hasOwn(indexes, DELETED_INDEX);
+}
 
 /** Protects a record from eviction for as long as it shows a pending write. */
 export function pin(record: StoredRecord): StoredRecord {
@@ -54,6 +82,36 @@ export function pin(record: StoredRecord): StoredRecord {
     class: "durable",
     indexes: { ...indexes, [PENDING_INDEX]: "" },
   };
+}
+
+/** Pins a local edit, so that it outlives the pending write it replaced on screen. */
+export function pinEdit(record: StoredRecord): StoredRecord {
+  const pinned = pin(record);
+  pinned.indexes[EDIT_INDEX] = record.indexes[CACHE_INDEX] ?? "";
+  return pinned;
+}
+
+/** Returns a local edit to its own storage class. */
+export function unpin(record: StoredRecord): StoredRecord {
+  const {
+    [PENDING_INDEX]: _,
+    [EDIT_INDEX]: position,
+    ...indexes
+  } = record.indexes;
+  return position
+    ? {
+        ...record,
+        class: "cache",
+        indexes: { ...indexes, [CACHE_INDEX]: position },
+      }
+    : { ...record, indexes };
+}
+
+/** Whether a record shows a pending write rather than a local edit. */
+export function showsWrite({ indexes }: StoredRecord): boolean {
+  return (
+    Object.hasOwn(indexes, PENDING_INDEX) && !Object.hasOwn(indexes, EDIT_INDEX)
+  );
 }
 
 export function variable<T extends MTPStorageType, S extends MTPSchema>(
@@ -124,6 +182,7 @@ export async function encode(
     encrypted,
     indexes,
     class: definition.class === "cache" ? "cache" : "durable",
+    ...(definition.maxRecords === undefined ? {} : { cacheLimit: definition.maxRecords }),
     value: encrypted
       ? structuredClone(await encryption!.encrypt(value, address))
       : value,

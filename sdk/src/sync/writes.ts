@@ -5,6 +5,7 @@ import {
   context,
   decrypt,
   encode,
+  isPinnedDeletion,
   migrate,
   type Definition,
 } from "../storage/definition.js";
@@ -12,15 +13,17 @@ import type { StorageObservable } from "../storage/observable.js";
 import {
   RAW_OBSERVE,
   RAW_TRANSACTION,
-  SYNC_INDEX,
   type Batch,
 } from "../storage/transaction.js";
 import {
+  OUTDATED_INDEX,
   readServerRecord,
   refreshRecords,
   settleWrites,
   showWrite,
+  SYNC_INDEX,
   unsettledWrites,
+  valueRevision,
 } from "./overlay.js";
 import {
   appendWrite,
@@ -79,12 +82,12 @@ export async function queueWrite(
   await database[RAW_TRANSACTION](async (batch, { scope: identity, encryption }) => {
     const state = await openState(batch, scope);
     const address = context(identity, definition, key);
-    const overlaid = (await unsettledWrites(batch, type, key)).length > 0;
+    const unsettled = await unsettledWrites(batch, type, key);
     const shown = (await batch.read({ type, key }))[0];
     if (shown && shown.version > address.version)
       throw new Error(`Newer storage version for ${type}`);
 
-    await appendWrite(batch, {
+    const write: StoredWrite = {
       id,
       queue: scope,
       type,
@@ -98,11 +101,12 @@ export async function queueWrite(
       owner,
       generation: state?.generation ?? null,
       base: rejectOutdated
-        ? await knownRevision(batch, state, scope, type, key, overlaid)
+        ? await knownRevision(batch, state, scope, type, key, unsettled)
         : null,
       ...(serialized ? { dictionary: await rememberDictionary(batch) } : {}),
-    });
-    await showWrite(batch, type, key, overlaid);
+    };
+    await appendWrite(batch, write);
+    await showWrite(batch, write, unsettled.length > 0);
   });
   return id;
 }
@@ -123,14 +127,24 @@ async function knownRevision(
   scope: string,
   type: string,
   key: string,
-  overlaid: boolean,
+  unsettled: readonly QueuedRow[],
 ): Promise<number> {
-  if (state?.revision != null) return state.revision;
+  const record = await readServerRecord(batch, type, key, unsettled.length > 0);
+  const delivered = record?.indexes[SYNC_INDEX]?.startsWith(`${scope}\0`)
+    ? record
+    : undefined;
   // An incomplete snapshot only covers the records it already delivered.
-  const record = await readServerRecord(batch, type, key, overlaid);
-  return record?.indexes[SYNC_INDEX] === `${scope}\0${state?.epoch}`
-    ? (state?.snapshot?.base ?? 0)
-    : 0;
+  const cursor = state?.revision ??
+    (delivered?.indexes[SYNC_INDEX] === `${scope}\0${state?.epoch}`
+      ? state?.snapshot?.base ?? 0
+      : 0);
+  const received = delivered ? valueRevision(delivered) : 0;
+  const known = delivered && Object.hasOwn(delivered.indexes, OUTDATED_INDEX)
+    ? received
+    : Math.max(cursor, received);
+
+  // This device also knows its own applied writes before sync returns them.
+  return unsettled.reduce((base, { write }) => Math.max(base, write.revision ?? 0), known);
 }
 
 /** Tries a blocked write again, or queues a rejected one as a new write. */
@@ -152,9 +166,9 @@ export async function retryWrite(
 
     const { pruned: _pruned, ...input } = write;
     const { type, key } = input;
-    const overlaid = (await unsettledWrites(batch, type, key)).length > 0;
+    const unsettled = await unsettledWrites(batch, type, key);
     removeWrite(batch, row);
-    await appendWrite(batch, {
+    const next: StoredWrite = {
       ...input,
       // The server may have stored the old ID along with its refusal.
       id: renewed,
@@ -162,9 +176,10 @@ export async function retryWrite(
       base:
         write.base === null
           ? null
-          : await knownRevision(batch, state, scope, type, key, overlaid),
-    });
-    await showWrite(batch, type, key, overlaid);
+          : await knownRevision(batch, state, scope, type, key, unsettled),
+    };
+    await appendWrite(batch, next);
+    await showWrite(batch, next, unsettled.length > 0);
   });
 }
 
@@ -292,15 +307,15 @@ export async function finishWrite(
         saveWrite(batch, { ...later, write: { ...later.write, base: result } });
     }
     const state = await readSyncState(batch, scope);
-    if (state) await settleWrites(batch, scope, state.revision, state.epoch);
+    if (state) await settleWrites(batch, scope, state);
   });
 }
 
 /**
- * - `pending`: a write the server has not settled is shown.
+ * - `pending`: a write to the record has not settled.
  * - `rejected`: a write was rejected and still waits for a decision.
  * - `synced`: the stored copy is current.
- * - `cached`: the stored copy may be outdated, or was only written locally.
+ * - `cached`: the stored copy is or may be outdated, or was only written locally.
  */
 export type RecordState = "cached" | "pending" | "synced" | "rejected";
 
@@ -313,8 +328,9 @@ export function observeRecord(
 ): StorageObservable<RecordState | undefined> {
   return database[RAW_OBSERVE]({ type, key }, async (batch) => {
     const [record] = await batch.read({ type, key });
-    if (!record) return undefined;
-    return record.indexes[SYNC_INDEX]?.startsWith(`${scope}\0`)
+    if (!record || isPinnedDeletion(record)) return undefined;
+    return record.indexes[SYNC_INDEX]?.startsWith(`${scope}\0`) &&
+      !Object.hasOwn(record.indexes, OUTDATED_INDEX)
       ? "synced"
       : "cached";
   });

@@ -160,16 +160,16 @@ function revision(value: unknown): number {
 function parseRecords(client: MTPClient<any>, value: unknown): SyncRecord[] {
   if (!Array.isArray(value)) throw new Error("Sync server sent invalid records");
   return value.map((entry) => {
-    const [type, key, state] = Array.isArray(entry) ? entry : [];
+    const [type, key, state, at = 0] = Array.isArray(entry) ? entry : [];
     if (typeof type !== "string" || typeof key !== "string")
       throw new Error("Sync server sent an invalid record");
-    if (state === null) return { type, key, change: "deleted" };
-    if (state === "pruned") return { type, key, change: "pruned" };
+    const address = { type, key, revision: revision(at) };
+    if (state === null) return { ...address, change: "deleted" };
+    if (state === "pruned") return { ...address, change: "pruned" };
     if (!(state instanceof Uint8Array))
       throw new Error("Sync server sent an invalid record");
     return {
-      type,
-      key,
+      ...address,
       change: {
         // Protected values stay serialized, because only the application can open them.
         value: PROTECTED_KINDS.includes(state[0])

@@ -84,34 +84,20 @@ export class MemoryAdapter implements StorageAdapter {
     query: StorageQuery,
     limit?: number,
   ): Promise<{ revision: number; records: StoredRecord[] }> {
-    this.#assertOpen();
-    const state = this.#scopes.get(scope);
-    const table = state?.tables.get(query.type);
-    let records: StoredRecord[] = [];
-
-    if (table && query.key !== undefined) {
-      const record = table.records.get(query.key);
-      if (record && matches(record, query)) records = [record];
-    } else if (table) {
-      const bounds = rangeBounds(query);
-      const entries = table.indexes.get(query.index);
-
-      if (bounds && entries) {
-        const start = lowerBound(entries, bounds.lower);
-        const end = bounds.upper === undefined
-          ? entries.length
-          : lowerBound(entries, bounds.upper);
-        records = entries
-          .slice(start, limit === undefined ? end : Math.min(end, start + limit))
-          .map(({ key }) => table.records.get(key)!);
-      }
-    }
-
+    const { revision, records } = this.#select(scope, query, limit);
+    // Clone separately so returned records never share nested values.
     return {
-      revision: state?.revision ?? 0,
-      // Clone separately so returned records never share nested values.
+      revision,
       records: records.map((record) => structuredClone(record)),
     };
+  }
+
+  async count(
+    scope: string,
+    query: StorageQuery,
+  ): Promise<{ revision: number; count: number }> {
+    const { revision, records } = this.#select(scope, query);
+    return { revision, count: records.length };
   }
 
   async commit(
@@ -178,32 +164,41 @@ export class MemoryAdapter implements StorageAdapter {
     return changes.length ? { revision: ++state.revision, changes } : null;
   }
 
-  async evictCache(
-    scope: string,
-    type: string,
-    index: string,
-    keep: number,
-  ): Promise<StorageCommit | null> {
-    this.#assertOpen();
-    const state = this.#scopes.get(scope);
-    const table = state?.tables.get(type);
-    const cached = (table?.indexes.get(index) ?? []).filter(
-      ({ key }) => table!.records.get(key)!.class === "cache",
-    );
-    const excess = cached.slice(0, Math.max(0, cached.length - keep));
-    if (!state || !table || !excess.length) return null;
-
-    for (const { key } of excess) remove(table, key);
-    if (table.records.size === 0) state.tables.delete(type);
-    return {
-      revision: ++state.revision,
-      changes: excess.map(({ key }) => ({ type, key })),
-    };
-  }
-
   close(): void {
     this.#closed = true;
     this.#scopes.clear();
+  }
+
+  /** Finds matching records without copying them. */
+  #select(
+    scope: string,
+    query: StorageQuery,
+    limit?: number,
+  ): { revision: number; records: StoredRecord[] } {
+    this.#assertOpen();
+    const state = this.#scopes.get(scope);
+    const table = state?.tables.get(query.type);
+    let records: StoredRecord[] = [];
+
+    if (table && query.key !== undefined) {
+      const record = table.records.get(query.key);
+      if (record && matches(record, query)) records = [record];
+    } else if (table) {
+      const bounds = rangeBounds(query);
+      const entries = table.indexes.get(query.index);
+
+      if (bounds && entries) {
+        const start = lowerBound(entries, bounds.lower);
+        const end = bounds.upper === undefined
+          ? entries.length
+          : lowerBound(entries, bounds.upper);
+        records = entries
+          .slice(start, limit === undefined ? end : Math.min(end, start + limit))
+          .map(({ key }) => table.records.get(key)!);
+      }
+    }
+
+    return { revision: state?.revision ?? 0, records };
   }
 
   #assertOpen(): void {

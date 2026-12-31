@@ -1,7 +1,7 @@
 //! Positional arrays carried in the `Content` field of `StorageSync` frames.
 //!
 //! Receivers ignore trailing elements, so later revisions can append fields.
-use crate::hooks::{RecordState, Revision, WriteOutcome};
+use crate::hooks::{LoggedState, Revision, WriteOutcome};
 use mtp_codec::{
     CodecError, CommunicationType, CommunicationValue, DataType, DataValue, EncodeLimits, TypeMap,
 };
@@ -271,28 +271,35 @@ impl Reply<'_> {
     }
 }
 
-/// Encode a record as `[type, key, bytes | null | "pruned"]` with its size.
+/// Encode a record as `[type, key, bytes | null | "pruned", revision]` with its size.
+///
+/// The revision belongs to the value, so a pruned record carries an earlier one.
 pub(crate) fn record(
     data_type: String,
     key: String,
-    state: RecordState,
+    state: LoggedState,
     max_value_bytes: usize,
 ) -> Result<(DataValue, usize), CodecError> {
     let names = data_type.len() + key.len();
-    let (state, size) = match state {
-        RecordState::Upsert(value) => {
+    let (state, revision, size) = match state {
+        LoggedState::Upsert(value, revision) => {
             let bytes = value.to_bytes_with_limits(EncodeLimits {
                 max_output_size: max_value_bytes,
                 ..EncodeLimits::default()
             })?;
             let size = bytes.len();
-            (DataValue::Bytes(bytes), size)
+            (DataValue::Bytes(bytes), revision, size)
         }
-        RecordState::Deleted => (DataValue::Null, 0),
-        RecordState::Pruned => (DataValue::Str("pruned".into()), 6),
+        LoggedState::Deleted(revision) => (DataValue::Null, revision, 0),
+        LoggedState::Pruned(revision) => (DataValue::Str("pruned".into()), revision, 6),
     };
     Ok((
-        DataValue::Array(vec![DataValue::Str(data_type), DataValue::Str(key), state]),
-        names + size + 32,
+        DataValue::Array(vec![
+            DataValue::Str(data_type),
+            DataValue::Str(key),
+            state,
+            DataValue::UnsignedNumber(revision.into()),
+        ]),
+        names + size + 48,
     ))
 }
