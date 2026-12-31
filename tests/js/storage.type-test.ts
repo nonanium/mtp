@@ -1,6 +1,7 @@
 import type { MTPSchema } from "../../sdk/src/sdk/schema.js";
 import {
   collection,
+  createStorage,
   derived,
   type MTPDatabase,
   type StorageObservable,
@@ -73,3 +74,36 @@ void db.set(notes, "red");
 void db.delete(notes, 1);
 // @ts-expect-error only collections support range scans
 void db.scan(count);
+
+const storage = createStorage({ identity: "app" });
+const theme = storage.variable("Theme", { schema: integer, default: 0, write: true });
+const title = storage.variable("Title", { schema: integer, sync: true });
+declare const message: MTPSchema<{ id: string; size: number }>;
+const messages = storage.collection("Messages", {
+  schema: message,
+  key: "id",
+  write: true,
+  sync: true,
+});
+const tags = storage.collection("Tags", { schema: note, write: true });
+
+theme.get() satisfies Promise<number>;
+title.get() satisfies Promise<number | undefined>;
+// @ts-expect-error without a default nothing may be stored
+title.get() satisfies Promise<number>;
+void theme.set(1);
+void messages.set({ id: "a", size: 1 });
+void tags.set("k", "red");
+messages.observe({ prefix: "a" }) satisfies StorageObservable<
+  { key: string; value: { id: string; size: number } }[]
+>;
+// @ts-expect-error declarations are read-only by default
+void title.set(1);
+// @ts-expect-error the key comes from the value
+void messages.set("a", { id: "a", size: 1 });
+// @ts-expect-error a collection without a key field needs a key
+void tags.set("red");
+// @ts-expect-error keys must be string fields
+storage.collection("Sizes", { schema: message, key: "size" });
+// @ts-expect-error defaults must match the schema input
+storage.variable("Bad", { schema: integer, default: "0" });

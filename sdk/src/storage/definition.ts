@@ -5,6 +5,7 @@ import type {
 } from "../schema.js";
 import type { MTPStorageType } from "mtp/type-map";
 import type { StoredRecord } from "./adapter.js";
+import { errorMessage, StorageError } from "./error.js";
 
 export interface StorageContext {
   scope: string;
@@ -153,6 +154,30 @@ export function context(
   return { scope, type, key, version };
 }
 
+export function newerVersion(type: string): StorageError {
+  return new StorageError("newer_version", `Newer storage version for ${type}`);
+}
+
+export function encryptionMismatch(type: string): StorageError {
+  return new StorageError("encryption", `Encryption mismatch for ${type}`);
+}
+
+/** Parses an input that the caller no longer uses. */
+export async function parse<S extends MTPSchema>(
+  { type, schema }: { type: string; schema: S },
+  input: unknown,
+): Promise<MTPSchemaOutput<S>> {
+  try {
+    return (await schema.parseAsync(input)) as MTPSchemaOutput<S>;
+  } catch (cause) {
+    throw new StorageError(
+      "invalid_value",
+      `Invalid value for ${type}: ${errorMessage(cause)}`,
+      { cause },
+    );
+  }
+}
+
 export async function encode(
   definition: Definition,
   address: StorageContext,
@@ -161,7 +186,7 @@ export async function encode(
 ) {
   const { type, key, version } = address;
   const value = structuredClone(input);
-  const output = await definition.schema.parseAsync(structuredClone(value));
+  const output = await parse(definition, structuredClone(value));
   const indexes: Record<string, string> = Object.create(null);
   for (const [name, project] of Object.entries(definition.indexes ?? {})) {
     if (name.startsWith("\0")) throw new TypeError(`Reserved index: ${name}`);
@@ -174,7 +199,10 @@ export async function encode(
     indexes[CACHE_INDEX] = String(Date.now()).padStart(16, "0");
   const encrypted = definition.encrypted ?? false;
   if (encrypted && !encryption)
-    throw new Error(`Missing encryption provider for ${type}`);
+    throw new StorageError(
+      "encryption",
+      `Missing encryption provider for ${type}`,
+    );
   const record: StoredRecord = {
     type,
     key,
@@ -197,7 +225,10 @@ export async function decrypt(
   encryption?: StorageEncryption,
 ): Promise<unknown> {
   if (encrypted && !encryption)
-    throw new Error(`Missing encryption provider for ${type}`);
+    throw new StorageError(
+      "encryption",
+      `Missing encryption provider for ${type}`,
+    );
   const input = structuredClone(value);
   return encrypted
     ? encryption!.decrypt(input, { scope, type, key, version })
@@ -210,11 +241,14 @@ export async function migrate(
   from: number,
   input: unknown,
 ): Promise<unknown> {
-  if (from > version) throw new Error(`Newer storage version for ${type}`);
+  if (from > version) throw newerVersion(type);
   for (let next = from + 1; next <= version; next++) {
     const step = migrations?.[next];
     if (!step)
-      throw new Error(`Missing migration for ${type} to version ${next}`);
+      throw new StorageError(
+        "missing_migration",
+        `Missing migration for ${type} to version ${next}`,
+      );
     input = await step(input);
   }
   return input;
@@ -228,12 +262,12 @@ export async function decode(
 ) {
   const { scope, type, version } = address;
   if (record.version > version)
-    throw new Error(`Newer storage version for ${type}`);
+    throw newerVersion(type);
   const input = await decrypt(scope, record, encryption);
   if (record.version === version) {
     if (record.encrypted !== (definition.encrypted ?? false))
-      throw new Error(`Encryption mismatch for ${type}`);
-    return { output: await definition.schema.parseAsync(input) };
+      throw encryptionMismatch(type);
+    return { output: await parse(definition, input) };
   }
   const migrated = await encode(
     definition,

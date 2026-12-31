@@ -307,6 +307,19 @@ export function observeQueue(
   );
 }
 
+/** Observes the writes of every sync scope in the database, in order per scope. */
+export function observeWrites(
+  database: MTPDatabase,
+  definitions: ReadonlyMap<string, Definition>,
+): StorageObservable<QueuedWrite[]> {
+  return database[RAW_OBSERVE]({ type: WRITE_TYPE }, async (batch, context) => {
+    const rows = (await read(batch, {})).filter(
+      ({ write }) => !write.queue.startsWith(OUTBOX_PREFIX),
+    );
+    return (await describeAll(rows, context, definitions)) as QueuedWrite[];
+  });
+}
+
 /**
  * Lists every queued, blocked and rejected write in the database, including
  * those of scopes and outboxes that are not open. Check it before a logout.

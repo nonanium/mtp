@@ -10,6 +10,8 @@ web-client/node_modules
 web-client/public/host_public_key_bundle.hex
 web-client/public/mtp_dev_cert_hash.txt
 web-client/dist/
+storage-app/dist/
+storage-sync.db*
 
 client.id
 *.mk

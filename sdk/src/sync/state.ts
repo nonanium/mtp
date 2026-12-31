@@ -1,8 +1,10 @@
 import type { StoredRecord } from "../storage/adapter.js";
 import type { MTPDatabase } from "../storage/database.js";
+import { PendingWritesError, StorageError } from "../storage/error.js";
 import {
   context,
   encode,
+  newerVersion,
   type Definition,
 } from "../storage/definition.js";
 import { equal } from "../storage/equal.js";
@@ -57,14 +59,6 @@ export interface SyncRecord {
   change: { value: unknown } | "deleted" | "pruned";
   // Revision of the value, or of the one that was pruned.
   revision: number;
-}
-
-/** Clearing would lose writes that the server has not confirmed. */
-export class PendingWritesError extends Error {
-  constructor(readonly scope: string) {
-    super(`Sync scope ${scope} has writes the server has not confirmed`);
-    this.name = "PendingWritesError";
-  }
 }
 
 /** Another tab or a cleared cache moved the state, so this attempt must start over. */
@@ -215,12 +209,12 @@ export async function commitState(
       const { record: current, writes } = target;
       const overlaid = writes.length > 0;
       const definition = definitions.get(type);
-      if (!definition) throw new Error(`Unexpected synced type: ${type}`);
+      if (!definition) throw new StorageError("protocol", `Unexpected synced type: ${type}`);
       if (definition.kind === "variable" && key !== "")
-        throw new Error(`Unexpected key for synced variable: ${type}`);
+        throw new StorageError("protocol", `Unexpected key for synced variable: ${type}`);
       const address = context(owner, definition, key);
       if (current && current.version > address.version)
-        throw new Error(`Newer storage version for ${type}`);
+        throw newerVersion(type);
       // A later snapshot page or projected change may already have delivered a newer value.
       if (
         current?.indexes[SYNC_INDEX] === marker &&

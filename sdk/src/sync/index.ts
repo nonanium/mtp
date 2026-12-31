@@ -1,3 +1,4 @@
+export { syncWith, type SyncWithOptions } from "./engine.js";
 export {
   outbox,
   type Outbox,
@@ -9,10 +10,12 @@ export {
   type QueuedMessage,
   type QueuedWrite,
 } from "./queue.js";
-export { clearSync, PendingWritesError } from "./state.js";
+export { PendingWritesError } from "../storage/error.js";
+export { clearSync } from "./state.js";
 export {
   sync,
   type StorageSync,
+  type SyncDiagnostics,
   type SyncOptions,
   type SyncStatus,
 } from "./sync.js";

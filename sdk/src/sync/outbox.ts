@@ -1,6 +1,7 @@
 import { ConnectionState, type MTPClient } from "../sdk/client.js";
 import type { MTPDatabase } from "../storage/database.js";
 import { decrypt, encode, type Definition } from "../storage/definition.js";
+import { StorageError } from "../storage/error.js";
 import { isolate, type StorageObservable } from "../storage/observable.js";
 import { RAW_TRANSACTION } from "../storage/transaction.js";
 import {
@@ -113,7 +114,7 @@ class OutboxRunner implements Outbox {
     bytes: Uint8Array,
     { metadata }: { metadata?: unknown } = {},
   ): Promise<string> {
-    if (this.#closed) throw new Error("Outbox is closed");
+    if (this.#closed) throw new StorageError("closed", "Outbox is closed");
     if (!(bytes instanceof Uint8Array))
       throw new TypeError("An outbox message must be a Uint8Array");
     const id = crypto.randomUUID();

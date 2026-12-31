@@ -11,7 +11,10 @@ import {
   context,
   decode,
   encode,
+  encryptionMismatch,
   isPinnedDeletion,
+  newerVersion,
+  parse,
   PENDING_INDEX,
   pinEdit,
   pinnedDeletion,
@@ -19,6 +22,7 @@ import {
   type StorageContext,
   type StorageEncryption,
 } from "./definition.js";
+import { StorageError } from "./error.js";
 import { compareRecords, matches } from "./range.js";
 
 export type Key<D extends Definition> = D["kind"] extends "collection"
@@ -44,9 +48,9 @@ export interface StorageTransaction {
   ): Promise<{ key: string; value: MTPSchemaOutput<D["schema"]> }[]>;
 }
 
-export class Conflict extends Error {
+export class Conflict extends StorageError {
   constructor() {
-    super("Storage changed during the transaction");
+    super("conflict", "Storage changed during the transaction");
   }
 }
 
@@ -196,11 +200,11 @@ export function operations(
   ): Promise<StoredRecord | undefined> {
     const [existing] = await target.read({ type, key });
     if (existing && existing.version > version)
-      throw new Error(`Newer storage version for ${type}`);
+      throw newerVersion(type);
     if (
       existing?.version === version && !isPinnedDeletion(existing) &&
       existing.encrypted !== encrypted
-    ) throw new Error(`Encryption mismatch for ${type}`);
+    ) throw encryptionMismatch(type);
     return existing;
   }
 
@@ -215,7 +219,7 @@ export function operations(
         return decoded.output;
       }
       if (Object.hasOwn(d, "default"))
-        return d.schema.parseAsync(structuredClone(d.default));
+        return parse(d, structuredClone(d.default));
     },
     async set(d, ...args) {
       const key = d.kind === "variable" ? "" : (args[0] as string);
@@ -251,7 +255,7 @@ export function operations(
         query.index !== undefined &&
         !Object.hasOwn(d.indexes ?? {}, query.index)
       )
-        throw new Error(`Unknown index: ${query.index}`);
+        throw new TypeError(`Unknown index: ${query.index}`);
 
       // Old projections cannot tell us which rows match the new index.
       const reindex = query.index !== undefined && version > 1;

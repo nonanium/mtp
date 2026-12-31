@@ -18,6 +18,8 @@ Area-specific guides:
 - [Type maps](./docs/TYPE-MAP.md)
 - [Offline storage](./docs/STORAGE.md)
 - [Storage sync](./docs/SYNC.md)
+- [Rust database hooks](./docs/STORAGE-HOOKS.md)
+- [Storage migrations](./docs/STORAGE-MIGRATIONS.md)
 - [Error reference](./docs/ERRORS.md)
 - [Troubleshooting](./docs/TROUBLESHOOTING.md)
 - [Operations](./docs/OPERATIONS.md)
@@ -32,8 +34,8 @@ The JavaScript package is `mtp`.
 - `mtp/raw` exports generated WASM bindings for lower-level integrations.
 - `mtp/vite` exports the Vite integration that builds app-specific bindings.
 - `mtp/type-map` exports generated TypeScript type-name unions.
-- `mtp/storage` provides [typed offline storage](./docs/STORAGE.md) without a connection or WASM initialization.
-- `mtp/sync` copies [server-authoritative records](./docs/SYNC.md) into that storage and sends queued client writes.
+- `mtp/storage` keeps an app's state in [typed offline storage](./docs/STORAGE.md), declared once per value. It needs no connection or WASM initialization.
+- `mtp/sync` lets those declarations [sync with a server](./docs/SYNC.md), including writes made offline.
 
 Use the [WASM client guide](./docs/WASM-CLIENT.md) for installation, type-map configuration, credentials, certificate pins, requests, subscriptions, pipes, and protocol pings. Use the SDK methods before raw bindings because the raw API does not provide the wrapper's validation, persistence, timeout, logging, or lifecycle handling.
 
@@ -61,7 +63,7 @@ Feature summary:
 | `files` | `mtp::files` | `.mk` keyrings and `.mpkb` public bundles; also enables `crypto` |
 | `raw` | Raw file APIs | Legacy plaintext keyring migration APIs |
 | `web-server` | `mtp::webserver` | HTTPS server with HTTP/1.1, HTTP/2, HTTP/3, and MTP over WebTransport or WebSocket |
-| `sync` | `mtp::sync` | Storage hooks and protocol for [storage sync](./docs/SYNC.md) |
+| `sync` | `mtp::sync` | [Database hooks](./docs/STORAGE-HOOKS.md) and protocol for storage sync |
 | `full-server` | Native host and web-server surface | `host`, `web-server`, `crypto`, `pipes`, and `sync` together |
 | `tls` | `mtp::crypto::tls` | Development self-signed certificate generation |
 | `insecure-tls` | Lower-level transport | Development-only certificate verification bypass, gated by `MTP_INSECURE_TLS=1` |
@@ -122,4 +124,4 @@ The type-map build script reads YAML and generates `CommunicationType` and `Data
 
 ## Examples
 
-The [`tests/fixtures/example/`](./tests/fixtures/example/) workspace contains native client, native server, key-generation, WebTransport server, browser client, and storage sync examples. `storage-sync` is a reference server on its own SQLite database. The example server stores its generated development certificate and host keys locally; use the certificate pin it prints when connecting the example client.
+The [`tests/fixtures/example/`](./tests/fixtures/example/) workspace contains native client, native server, key-generation, WebTransport server, browser client, and storage sync examples. `storage-app` is a notes app whose state syncs with `storage-sync`, a reference server on its own SQLite database. In the dev shell, run `cargo run -p storage-sync` and `pnpm --filter mtp-storage-app dev`. The example server stores its generated development certificate and host keys locally; use the certificate pin it prints when connecting the example client.

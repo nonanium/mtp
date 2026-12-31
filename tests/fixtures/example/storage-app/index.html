@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Shared notes</title>
+    <link rel="stylesheet" href="/src/style.css" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Shared notes</h1>
+        <span id="status" role="status"></span>
+        <label>
+          Theme
+          <select id="theme">
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
+      </header>
+
+      <p id="announcement" hidden></p>
+
+      <form id="add">
+        <label for="content">New note</label>
+        <div class="row">
+          <input id="content" required maxlength="280" autocomplete="off" />
+          <button>Add</button>
+        </div>
+      </form>
+
+      <section id="unsaved" hidden>
+        <h2>Not accepted by the server</h2>
+        <ul></ul>
+      </section>
+
+      <ul id="notes"></ul>
+      <p id="empty" hidden>No notes yet.</p>
+      <p id="error" role="alert" hidden></p>
+    </main>
+  </body>
+</html>

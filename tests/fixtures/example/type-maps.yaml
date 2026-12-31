@@ -20,3 +20,8 @@ type_maps:
       ExampleNumber: 44
       ExampleRole: 45
       ExampleMetadata: 46
+      Note: 47
+      Announcement: 48
+
+local_types:
+  - Theme

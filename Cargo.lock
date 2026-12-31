@@ -4199,6 +4199,8 @@ dependencies = [
  "base64 0.23.1",
  "mtp",
  "rusqlite",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing-subscriber",
 ]

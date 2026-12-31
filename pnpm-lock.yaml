@@ -27,6 +27,22 @@ importers:
         specifier: ^7.0.0
         version: 7.0.2
 
+  tests/fixtures/example/storage-app:
+    dependencies:
+      mtp:
+        specifier: workspace:*
+        version: link:../../../../sdk
+      zod:
+        specifier: ^4.5.0
+        version: 4.6.7
+    devDependencies:
+      typescript:
+        specifier: ^7.0.0
+        version: 7.0.2
+      vite:
+        specifier: ^8.1.0
+        version: 8.1.0(@types/node@26.0.1)(yaml@2.9.0)
+
   tests/fixtures/example/web-client:
     dependencies:
       mtp:
@@ -506,6 +522,9 @@ packages:
     engines: {node: '>= 14.6'}
     hasBin: true
 
+  zod@4.6.7:
+    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
+
 snapshots:
 
   '@emnapi/core@1.11.1':
@@ -821,3 +840,5 @@ snapshots:
       yaml: 2.9.0
 
   yaml@2.9.0: {}
+
+  zod@4.6.7: {}

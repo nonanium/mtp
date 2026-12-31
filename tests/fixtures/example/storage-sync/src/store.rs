@@ -1,5 +1,6 @@
 //! The application side of storage sync: its tables, SQL, and access rules.
 
+use crate::schema;
 use mtp::codec::DataValue;
 use mtp::sync::{
     Access, Acknowledgement, Change, ChangePage, ChangeRequest, LogBounds, LoggedChange,
@@ -18,7 +19,10 @@ const REPLICA_TTL_SECONDS: i64 = 90 * 24 * 60 * 60;
 pub(crate) const ANYONE: u64 = 0;
 
 /// Clients may write these types. Everything else stays read-only.
-const WRITABLE: &[&str] = &["ExampleText"];
+const WRITABLE: &[&str] = &["ExampleText", "Note"];
+
+/// Only the server knows this limit, so clients learn about it from a rejection.
+const MAX_NOTES: i64 = 20;
 
 const SCHEMA: &str = "
     PRAGMA journal_mode = WAL;
@@ -111,6 +115,21 @@ impl Store {
         })
         .await
         .expect("database task panicked")
+    }
+
+    /// Let everyone use a scope if this database has never been used.
+    pub(crate) async fn open_to_everyone(&self, scope: &'static str) -> rusqlite::Result<()> {
+        self.transaction(move |transaction| {
+            transaction.execute(
+                "INSERT INTO access (scope, client_id, generation)
+                 SELECT ?1, ?2, '1'
+                 WHERE NOT EXISTS (SELECT 1 FROM access)
+                   AND NOT EXISTS (SELECT 1 FROM heads)",
+                params![scope, ANYONE.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
     }
 
     /// Allow a client to read a scope. A new generation cuts off older copies.
@@ -212,13 +231,21 @@ fn discard_changes(
     Ok(())
 }
 
+fn other_notes(transaction: &Transaction<'_>, scope: &str, key: &str) -> rusqlite::Result<i64> {
+    transaction.query_row(
+        "SELECT COUNT(*) FROM records WHERE scope = ?1 AND type = 'Note' AND key <> ?2",
+        params![scope, key],
+        |row| row.get(0),
+    )
+}
+
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs().cast_signed())
 }
 
-// Values here contain no type IDs, so the same bytes work for every type map.
+// This build has one protocol version, so stored field IDs fit every type map.
 fn decode(bytes: &[u8]) -> rusqlite::Result<DataValue> {
     DataValue::try_from_bytes(bytes).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Blob, Box::new(error))
@@ -447,11 +474,18 @@ impl SyncStore for Store {
             }
             let state = match request.action {
                 WriteAction::Delete => RecordState::Deleted,
-                WriteAction::Set(DataValue::Str(text)) if !text.trim().is_empty() => {
-                    RecordState::Upsert(DataValue::Str(text))
-                }
-                WriteAction::Set(_) => {
-                    return Ok(WriteOutcome::Rejected("text must not be empty".into()));
+                WriteAction::Set(value) => {
+                    if let Err(reason) =
+                        schema::validate(&data_type, &key, &value, &request.type_map)
+                    {
+                        return Ok(WriteOutcome::Rejected(reason.into()));
+                    }
+                    if data_type == "Note" && other_notes(transaction, &scope, &key)? >= MAX_NOTES {
+                        return Ok(WriteOutcome::Rejected(format!(
+                            "at most {MAX_NOTES} notes are allowed"
+                        )));
+                    }
+                    RecordState::Upsert(value)
                 }
             };
 

@@ -1,70 +1,93 @@
 # Offline storage
 
-`mtp/storage` runs independently of the client. It makes no requests and opens no
-pipes. To fill it from a server, add [storage sync](./SYNC.md). Store metadata here, not large files. The SDK manages
-its own IndexedDB database (`mtp-sdk` by default); no Rust database is involved.
+`mtp/storage` keeps an app's state on the device: typed, reactive and available
+without a connection. One declaration per value decides whether it stays local or
+[syncs with a server](./SYNC.md). It works with any framework or none.
 
-## Define data once
+Store metadata here, not large files. The SDK manages its own IndexedDB database
+(`mtp-sdk` by default); no Rust database is involved.
 
-Use a `DataTypes` name or add a device-only name to `local_types` in your
-[type map](./TYPE-MAP.md#local-storage-types). Map `mtp/type-map` to the generated
-declaration for compile-time name checks. The SDK persists names, never numeric
-IDs, protocol versions or dictionary fingerprints. Keep names stable when you
-change wire IDs. A rename is a different storage location.
+More guides: [sync](./SYNC.md), [Rust database hooks](./STORAGE-HOOKS.md) and
+[migrations](./STORAGE-MIGRATIONS.md). The
+[example app](../tests/fixtures/example/storage-app/src/storage.ts) uses all of them.
+
+## Declare values
 
 ```ts
-import { MTPDatabase, collection, variable } from "mtp/storage";
+import { createStorage } from "mtp/storage";
 import { z } from "zod";
 
-// local_types: [Draft, DraftCount]
-const drafts = collection(
-  "Draft",
-  z.object({ room: z.string(), text: z.string() }),
-  {
-    indexes: { room: (draft) => draft.room },
-  },
-);
-const count = variable("DraftCount", z.number(), { default: 0 });
-const db = new MTPDatabase({ scope: "app:account-42" });
+const storage = createStorage({ identity: "notes:account-42" });
 
-await db.transaction(async (tx) => {
-  if (!(await tx.get(drafts, "thread:7"))) {
-    await tx.set(count, ((await tx.get(count)) ?? 0) + 1);
-  }
-  await tx.set(drafts, "thread:7", { room: "work", text: "See you at noon" });
+// type-maps.yaml has local_types: [Theme, Draft]
+const theme = storage.variable("Theme", {
+  schema: z.enum(["system", "light", "dark"]),
+  default: "system",
+  write: true,
 });
-const byRoom = await db.scan(drafts, { index: "room", equals: "work" });
-const threads = await db.scan(drafts, { prefix: "thread:" });
-await db.close();
+const drafts = storage.collection("Draft", {
+  schema: z.object({ id: z.string(), room: z.string(), text: z.string() }),
+  key: "id",
+  indexes: { room: (draft) => draft.room },
+  write: true,
+});
+
+await theme.set("dark");
+await drafts.set({ id: "d1", room: "work", text: "See you at noon" });
+
+await theme.get(); // "dark"
+await drafts.get("d1"); // the draft or undefined
+await drafts.scan({ prefix: "d" }); // [{ key, value }] in key order
+await drafts.scan({ index: "room", equals: "work" });
+await drafts.delete("d1");
+await storage.close();
 ```
 
-Zod is illustrative. Any SDK `MTPSchema` works. Use one definition per name;
-variables have no record key, collections take a string key. `set` validates
-and stores structured-cloneable **input**, so even transforming schemas can
-parse it on every read. Do not pass extra sensitive fields expecting a schema
-to strip them before persistence. `get` returns parsed output or `undefined`;
-a `default` input is parsed on a miss without creating a row. `delete` takes
-the same arguments as `get`. `scan` returns `{ key, value }` rows sorted by
-primary key, or by projected string then primary key. `prefix`, `equals`,
-inclusive `from` and exclusive `to` intersect in UTF-16 code unit order.
+The first argument is a `DataTypes` name, or a device-only name from `local_types`
+in your [type map](./TYPE-MAP.md#local-storage-types). Map `mtp/type-map` to the
+generated declaration for compile-time name checks. The SDK persists names, never
+numeric IDs, protocol versions or dictionary fingerprints. A renamed type is a
+different storage location. Declare each type once per storage.
+
+| Option | Default | Purpose |
+| --- | --- | --- |
+| `schema` | Required | Any object with `parseAsync`, such as a Zod schema. |
+| `default` | `undefined` | Input that `get` and `observe` parse while nothing is stored. |
+| `write` | `false` | Allow this app to write. Without it, `set` and `delete` are missing from the type and reject with `read_only`. |
+| `class` | `durable` | See [lifetime](#lifetime-and-isolation). |
+| `sync` | `false` | Copy the value from a server, see [sync](./SYNC.md#declare-synced-values). |
+| `scope` | The storage's `scope` | Server scope of a synced value. |
+| `rejectOutdated` | `false` | See [sync writes](./SYNC.md#writes). |
+| `encrypted` | `false` | See [encryption at rest](#encryption-at-rest). |
+| `version`, `migrations` | `1` | See [migrations](./STORAGE-MIGRATIONS.md). |
+| `key` | None | Collections only. String field with the record key. Without it, call `set(key, value)`. |
+| `indexes` | None | Collections only. Functions that return a string to query by. |
+| `maxRecords` | None | `cache` collections only. |
+
+`set` validates and stores structured-cloneable **input**, so even transforming
+schemas can parse it on every read. Do not pass extra sensitive fields expecting
+a schema to strip them before persistence. `scan` sorts by primary key, or by
+projected string then primary key. `prefix`, `equals`, inclusive `from` and
+exclusive `to` intersect in UTF-16 code unit order.
 
 ## Lifetime and isolation
 
-Use a stable nonempty scope unique to the app and identity. Close the store
-when switching identities. Scopes prevent accidental mixing, not access by
+Use a stable nonempty `identity` unique to the app and account. Close the storage
+when switching accounts. Identities prevent accidental mixing, not access by
 other code on the same origin. Supply `adapter: new IndexedDBAdapter(name)`
 for a separate database or `adapter: new MemoryAdapter()` for a volatile store.
 Each store owns its adapter and closes it on `close()`.
 
 - `class: "durable"` (default): never evicted by the SDK. IndexedDB writes
   request strict durability. Quota errors reject rather than discarding data.
-- `class: "cache"`: `await db.clearCache()` removes only cache rows in this scope.
+- `class: "cache"`: `await storage.database.clearCache()` removes only cache rows of this
+  identity.
   A collection's `maxRecords` evicts the records that were stored longest ago
   in the same commit that exceeds it. A local edit over a pending sync write
   counts again when the last write to that record settles.
 - `class: "ephemeral"`: private to one store in memory, never written to disk.
 
-Neither removes durable data or a [pending client write](./SYNC.md#client-writes),
+Neither removes durable data or a [pending client write](./SYNC.md#writes),
 even if its definition is `cache`. An evicted record reads as missing. Sync does
 not fetch it again until it changes or a new snapshot starts.
 
@@ -72,39 +95,17 @@ Browsers can still clear an origin. For irreplaceable data, request persistent
 storage via `navigator.storage.persist()` where available, check the result
 and provide an export or backup path.
 
-## Transactions and upgrades
-
-Use `db.transaction` for consistent reads and read-modify-write sequences.
-Await each operation on `tx` before starting the next one. Do not call the
-parent store from inside the callback.
-Throw to cancel. Reads include staged writes. The SDK checks a scope revision
-on reads and atomically at commit. A competing write can cause the **entire
-callback to run again** (up to 32 attempts), so keep it free of external side
-effects. Independent `set` calls replace values; they do not merge. Validation,
-index projection and encryption finish before opening the write transaction.
-Tabs release their connections on database upgrades; reload an outdated app
-if opening the newer database rejects with `VersionError`.
-
-A definition's `version` starts at 1. Increment it for input, encryption or
-index changes. Each migration receives the previous stored input and returns
-the next input, optionally asynchronously. For example, to replace a string
-with an object, use `{ version: 2, migrations: { 2: text => ({ text }) } }`.
-Reads migrate and reindex atomically; failed migrations leave the old value
-intact. Secondary scans on versioned collections check the full collection for
-outdated projections first. Older definitions cannot overwrite newer rows.
-
 ## Reactivity
 
-`db.observe` returns an observable for one address or key range. It reads
+`observe` returns an observable for one value or key range. It reads
 nothing until its first subscriber and works with any framework.
 
 ```ts
 import { derived } from "mtp/storage";
 
-const total = db.observe(count);
-const draft = db.observe(drafts, "thread:7");
-const threads = db.observe(drafts, { prefix: "thread:" }); // or from, to; omit for all
-const label = derived([total, threads], (n, rows) => `${rows.length} of ${n}`);
+const draft = drafts.observe("d1");
+const all = drafts.observe({ prefix: "d" }); // or from, to; omit for all
+const label = derived([theme.observe(), all], (t, rows) => `${rows.length} (${t})`);
 
 const stop = label.subscribe(() => console.log(label.getSnapshot()));
 ```
@@ -120,8 +121,8 @@ atomicity applies within one store, not across independent stores.
 `subscribe` and `getSnapshot` work unbound, for example with React:
 
 ```tsx
-function Thread({ id }: { id: string }) {
-  const draft = useMemo(() => db.observe(drafts, id), [id]);
+function Draft({ id }: { id: string }) {
+  const draft = useMemo(() => drafts.observe(id), [id]);
   const snapshot = useSyncExternalStore(draft.subscribe, draft.getSnapshot);
   return <p>{snapshot.value?.text}</p>;
 }
@@ -156,13 +157,75 @@ resubscribes and reloads on every render.
 Index queries (`index`, `equals`) cannot be observed. Observe a key range and
 filter it with `derived`, or use `scan`.
 
+## Definitions and transactions
+
+`createStorage` builds on `MTPDatabase`, which is available as `storage.database`
+and on its own. Use it for transactions, and for
+[scopes chosen at runtime](./SYNC.md#scopes-chosen-at-runtime). It takes
+definitions, which every declaration has as `definition`:
+
+```ts
+import { MTPDatabase, collection, variable } from "mtp/storage";
+
+await storage.database.transaction(async (tx) => {
+  const draft = await tx.get(drafts.definition, "d1");
+  if (draft) await tx.set(theme.definition, "light");
+});
+
+// Without createStorage. Here `scope` is the identity on this device.
+const db = new MTPDatabase({ scope: "notes:account-42" });
+const count = variable("DraftCount", z.number(), { default: 0 });
+await db.set(count, 1);
+```
+
+The database does not check `write`, and its writes stay on this device. Write
+synced values through their declaration instead.
+
+Use `db.transaction` for consistent reads and read-modify-write sequences.
+Await each operation on `tx` before starting the next one. Do not call the
+parent store from inside the callback.
+Throw to cancel. Reads include staged writes. The SDK checks a scope revision
+on reads and atomically at commit. A competing write can cause the **entire
+callback to run again** (up to 32 attempts), so keep it free of external side
+effects. Independent `set` calls replace values; they do not merge. Validation,
+index projection and encryption finish before opening the write transaction.
+Tabs release their connections on database upgrades; reload an outdated app
+if opening the newer database rejects with `VersionError`.
+
+## Errors
+
+Failures are `StorageError`s with a `code`. Mistakes in calling the API, such as
+declaring a type twice, throw a `TypeError` or `RangeError`. Errors of IndexedDB
+itself, such as `QuotaExceededError`, and of your own callbacks are passed on
+unchanged.
+
+| Code | Meaning |
+| --- | --- |
+| `invalid_value` | The schema or the wire format does not accept the value. `cause` is the schema's error. |
+| `read_only` | The value is not declared with `write`. |
+| `conflict` | Other writers kept changing the storage during a transaction. |
+| `newer_version` | A newer build of the app stored the record. |
+| `missing_migration` | No migration leads to the declared version. |
+| `encryption` | The provider is missing, or `encrypted` changed without a new version. |
+| `pending_writes` | Clearing would lose unconfirmed writes (`PendingWritesError`). |
+| `clearing` | The sync scope is being cleared. |
+| `closed` | The storage was closed. |
+| `sync_ended` | The server refused access or the identity changed. |
+| `connection` | A sync request failed or timed out. |
+| `unavailable` | The server could not serve a sync request right now. |
+| `invalid_request` | The server does not accept the scope, a type or the message size. |
+| `protocol` | Client and server do not follow the same sync protocol. |
+
+The last four appear in the [sync status](./SYNC.md#status-and-diagnostics),
+where they are retried. They do not reject reads or writes.
+
 ## Encryption at rest
 
-Set `encrypted: true` on a definition and supply `encryption` to `MTPDatabase`.
+Set `encrypted: true` on a declaration and supply `encryption` to `createStorage`.
 Implement `StorageEncryption.encrypt(input, context)` and `decrypt(ciphertext,
 context)` as asynchronous inverses. Return structured-cloneable ciphertext;
 manage keys separately and bind `{ scope, type, key, version }` as authenticated
-associated data. Missing providers fail closed. Changing a definition does not
+associated data. Missing providers fail closed. Changing a declaration does not
 protect existing plaintext until the rows are migrated.
 
 **IndexedDB cannot index encrypted fields.** All addresses, versions, classes

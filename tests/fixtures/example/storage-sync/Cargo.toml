@@ -10,3 +10,7 @@ mtp = { path = "../../../..", features = ["crypto", "sync", "tls", "web-server"]
 rusqlite = { version = "0.40", features = ["bundled"] }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt-multi-thread"] }
 tracing-subscriber = "0.3.23"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

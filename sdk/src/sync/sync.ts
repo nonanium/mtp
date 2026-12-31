@@ -8,6 +8,7 @@ import type { MTPDatabase } from "../storage/database.js";
 import type { MTPSchemaInput } from "../schema.js";
 import type { Definition } from "../storage/definition.js";
 import { derived } from "../storage/derived.js";
+import { errorMessage, StorageError } from "../storage/error.js";
 import {
   isolate,
   type StorageObservable,
@@ -101,6 +102,32 @@ export interface SyncOptions {
   writable?: readonly Definition[];
 }
 
+/** A copyable description of a sync scope, without keys or values. */
+export interface SyncDiagnostics {
+  readonly scope: string;
+  readonly state: SyncStatus["state"];
+  /** Why sync ended. */
+  readonly reason?: string;
+  /** Types this client asks the server for. */
+  readonly types: readonly string[];
+  /** Types the client tries to write. The server decides on its own. */
+  readonly writable: readonly string[];
+  /** Whether the connected server accepts writes for any type. */
+  readonly serverWritable: boolean;
+  /** Last stored revision, or null before this sync connected or its snapshot is complete. */
+  readonly revision: number | null;
+  /** Latest revision the server announced on this connection. */
+  readonly head: number;
+  /** Unix time in milliseconds when everything was last stored. */
+  readonly liveAt?: number;
+  /** The latest failure, also after sync recovered from it. */
+  readonly lastError?: {
+    readonly code?: string;
+    readonly message: string;
+    readonly at: number;
+  };
+}
+
 export interface StorageSync {
   /**
    * Shows a value locally and queues it for the server, also while offline.
@@ -137,6 +164,7 @@ export interface StorageSync {
     readonly subscribe: (listener: () => void) => () => void;
     readonly getSnapshot: () => SyncStatus;
   };
+  diagnostics(): SyncDiagnostics;
   /** Stop syncing. Resolves once no more records will be written. Queued writes stay stored. */
   close(): Promise<void>;
 }
@@ -153,21 +181,21 @@ class Disconnected extends Error {}
 
 function revision(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
-    throw new Error("Sync server sent an invalid revision");
+    throw new StorageError("protocol", "Sync server sent an invalid revision");
   return value;
 }
 
 function parseRecords(client: MTPClient<any>, value: unknown): SyncRecord[] {
-  if (!Array.isArray(value)) throw new Error("Sync server sent invalid records");
+  if (!Array.isArray(value)) throw new StorageError("protocol", "Sync server sent invalid records");
   return value.map((entry) => {
     const [type, key, state, at = 0] = Array.isArray(entry) ? entry : [];
     if (typeof type !== "string" || typeof key !== "string")
-      throw new Error("Sync server sent an invalid record");
+      throw new StorageError("protocol", "Sync server sent an invalid record");
     const address = { type, key, revision: revision(at) };
     if (state === null) return { ...address, change: "deleted" };
     if (state === "pruned") return { ...address, change: "pruned" };
     if (!(state instanceof Uint8Array))
-      throw new Error("Sync server sent an invalid record");
+      throw new StorageError("protocol", "Sync server sent an invalid record");
     return {
       ...address,
       change: {
@@ -180,27 +208,35 @@ function parseRecords(client: MTPClient<any>, value: unknown): SyncRecord[] {
   });
 }
 
+/** Throws if a definition can never sync in this scope. */
+export function assertSyncable(
+  scope: string,
+  { type, class: storageClass }: Definition,
+): void {
+  const size = typeof scope === "string" ? new TextEncoder().encode(scope).length : 0;
+  if (size < 1 || size > 256 || scope.includes("\0"))
+    throw new TypeError("Sync scope must be 1 to 256 bytes without NUL");
+  if (storageClass === "ephemeral")
+    throw new TypeError(`${type} is ephemeral and cannot be synced`);
+  try {
+    encodeMTPDataValue({ [type]: null });
+  } catch (cause) {
+    throw new TypeError(`${type} is local-only and cannot be synced`, { cause });
+  }
+}
+
 function validate({ scope, definitions, writable = [] }: SyncOptions): {
   definitions: Map<string, Definition>;
   writable: Map<string, Definition>;
 } {
-  const size = typeof scope === "string" ? new TextEncoder().encode(scope).length : 0;
-  if (size < 1 || size > 256 || scope.includes("\0"))
-    throw new TypeError("Sync scope must be 1 to 256 bytes without NUL");
   if (!definitions.length) throw new TypeError("Sync requires a definition");
 
   const result = new Map<string, Definition>();
   for (const definition of definitions) {
-    const { type } = definition;
-    if (result.has(type)) throw new TypeError(`${type} is listed twice`);
-    if (definition.class === "ephemeral")
-      throw new TypeError(`${type} is ephemeral and cannot be synced`);
-    try {
-      encodeMTPDataValue({ [type]: null });
-    } catch (cause) {
-      throw new TypeError(`${type} is local-only and cannot be synced`, { cause });
-    }
-    result.set(type, definition);
+    if (result.has(definition.type))
+      throw new TypeError(`${definition.type} is listed twice`);
+    assertSyncable(scope, definition);
+    result.set(definition.type, definition);
   }
   for (const definition of writable) {
     if (result.get(definition.type) !== definition)
@@ -234,6 +270,9 @@ class SyncRunner {
   // Counts connection changes, so work from an older connection can notice.
   #connection = 0;
   #head = 0;
+  #revision: number | null = null;
+  #liveAt?: number;
+  #lastError?: SyncDiagnostics["lastError"];
   #ended?: Ended;
 
   constructor(
@@ -300,9 +339,12 @@ class SyncRunner {
     options: WriteOptions = {},
   ): Promise<string> {
     if (this.#closed || this.#status.state === "ended")
-      throw new Error("Sync has ended");
+      throw new StorageError(
+        this.#closed ? "closed" : "sync_ended",
+        "Sync has ended",
+      );
     if (this.#writable.get(definition.type) !== definition)
-      throw new TypeError(`${definition.type} is read-only`);
+      throw new StorageError("read_only", `${definition.type} is read-only`);
     if (typeof key !== "string") throw new TypeError("Invalid record key");
     return queueWrite(
       this.#client,
@@ -352,7 +394,32 @@ class SyncRunner {
     await this.#database[RAW_TRANSACTION](async () => {}).catch(() => {});
   }
 
+  diagnostics(): SyncDiagnostics {
+    const status = this.#status;
+    return {
+      scope: this.#scope,
+      state: status.state,
+      ...(status.state === "ended" ? { reason: status.reason } : {}),
+      types: [...this.#definitions.keys()],
+      writable: [...this.#writable.keys()],
+      serverWritable: this.#client.capabilities.includes(WRITE_CAPABILITY),
+      revision: this.#revision,
+      head: this.#head,
+      ...(this.#liveAt === undefined ? {} : { liveAt: this.#liveAt }),
+      ...(this.#lastError ? { lastError: this.#lastError } : {}),
+    };
+  }
+
   #report(status: SyncStatus): void {
+    if (status.state === "live") this.#liveAt = Date.now();
+    if (status.state === "error")
+      this.#lastError = {
+        ...(status.error instanceof StorageError
+          ? { code: status.error.code }
+          : {}),
+        message: errorMessage(status.error),
+        at: Date.now(),
+      };
     if (status.state === this.#status.state && status.state !== "error") return;
     this.#status = status;
     for (const { listener } of [...this.#listeners]) isolate(listener);
@@ -449,7 +516,7 @@ class SyncRunner {
           [id, type, key, prepared.value, base],
           () => confirmWrite(this.#database, row, state, clientIdentity(this.#client)),
         );
-        if (written !== id) throw new Error("Sync server answered a different write");
+        if (written !== id) throw new StorageError("protocol", "Sync server answered a different write");
         await finishWrite(
           this.#database,
           row,
@@ -470,47 +537,65 @@ class SyncRunner {
         throw new Disconnected();
       if (this.#ended) throw this.#ended;
       if (notificationError)
-        throw new Error("Sync notification failed", notificationError);
+        throw new StorageError(
+          "protocol",
+          "Sync notification failed",
+          notificationError,
+        );
     };
     const send: SyncRequest = async (operation, fields, before) => {
       check();
       // Keep the queue lock until the underlying write request actually settles.
       const cancelled = operation === "write" ? undefined :
         new Promise<never>((_, reject) => { this.#pending = reject; });
-      const response = this.#client.requestRaw(
-        FRAME_TYPE,
-        { Content: [operation, this.#subscription, ...fields] },
-        {
-          responseType: FRAME_TYPE,
-          beforeSend: before ? async () => {
-            await before();
-            check();
-          } : check,
-        },
-      );
+      let sent = false;
+      const response = this.#client
+        .requestRaw(
+          FRAME_TYPE,
+          { Content: [operation, this.#subscription, ...fields] },
+          {
+            responseType: FRAME_TYPE,
+            beforeSend: async () => {
+              await before?.();
+              check();
+              sent = true;
+            },
+          },
+        )
+        .catch((cause) => {
+          if (!sent) throw cause;
+          throw new StorageError(
+            "connection",
+            `Sync request failed: ${errorMessage(cause)}`,
+            { cause },
+          );
+        });
       const { data } = await (cancelled ? Promise.race([response, cancelled]) : response)
         .finally(() => { this.#pending = undefined; });
       check();
       const content = (data as { Content?: unknown } | null)?.Content;
       if (!Array.isArray(content) || content[1] !== this.#subscription)
-        throw new Error("Sync server sent an invalid response");
+        throw new StorageError("protocol", "Sync server sent an invalid response");
 
       const [reply, , ...result] = content;
       if (reply === REPLIES[operation]) return result;
       if (reply !== "unavailable")
-        throw new Error("Sync server sent an unexpected response");
+        throw new StorageError("protocol", "Sync server sent an unexpected response");
       const [code] = result;
       if (code === "unauthorized" || code === "identity_changed")
         throw new Ended(code);
       if (code === "snapshot_required") throw new SnapshotRequired();
-      throw new Error(`Sync request failed: ${String(code)}`);
+      throw new StorageError(
+        code === "invalid_request" ? "invalid_request" : "unavailable",
+        `Sync request failed: ${String(code)}`,
+      );
     };
-    const commit = (
+    const commit = async (
       expected: SyncState,
       next: SyncState,
       records?: SyncRecord[],
-    ) =>
-      commitState(
+    ) => {
+      const state = await commitState(
         this.#database,
         this.#scope,
         this.#definitions,
@@ -519,6 +604,9 @@ class SyncRunner {
         check,
         records,
       );
+      this.#revision = state.revision;
+      return state;
+    };
 
     this.#head = 0;
     // Disconnecting drops client subscriptions, so each connection needs its own.
@@ -565,6 +653,7 @@ class SyncRunner {
           state,
           check,
         );
+        this.#revision = state.revision;
       };
       await finish();
 
@@ -577,7 +666,7 @@ class SyncRunner {
         this.#client.maxMessageSize,
       ], () => commit(state, state));
       if (typeof generation !== "string" || !generation)
-        throw new Error("Sync server sent an invalid generation");
+        throw new StorageError("protocol", "Sync server sent an invalid generation");
       if (state.generation !== null && state.generation !== generation)
         throw new Ended("identity_changed");
       this.#head = Math.max(this.#head, revision(head));
@@ -600,7 +689,7 @@ class SyncRunner {
               () => commit(state, state),
             );
             if (stored !== state.revision)
-              throw new Error("Sync server acknowledged a different revision");
+              throw new StorageError("protocol", "Sync server acknowledged a different revision");
             acknowledged = state.revision;
           }
           for (let sent = 0; writes && this.#queued && sent < WRITE_BURST; sent++) {
@@ -621,7 +710,7 @@ class SyncRunner {
               after !== state.revision || throughRevision < after ||
               throughRevision > latestRevision || (throughRevision === after && after < latestRevision)
             )
-              throw new Error("Sync server sent changes out of order");
+              throw new StorageError("protocol", "Sync server sent changes out of order");
             this.#head = Math.max(this.#head, latestRevision);
             if (throughRevision > after)
               state = await commit(
@@ -684,11 +773,11 @@ class SyncRunner {
     const records = parseRecords(this.#client, values);
     const last = records.at(-1);
     if (progress && base !== progress.base)
-      throw new Error("Sync server changed the snapshot");
+      throw new StorageError("protocol", "Sync server changed the snapshot");
     if (typeof complete !== "boolean")
-      throw new Error("Sync server sent invalid snapshot progress");
+      throw new StorageError("protocol", "Sync server sent invalid snapshot progress");
     if (!complete && !last)
-      throw new Error("Sync server sent an empty snapshot page");
+      throw new StorageError("protocol", "Sync server sent an empty snapshot page");
 
     return commit(
       state,

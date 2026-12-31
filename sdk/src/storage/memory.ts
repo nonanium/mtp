@@ -5,6 +5,7 @@ import type {
   StorageQuery,
   StoredRecord,
 } from "./adapter.js";
+import { StorageError } from "./error.js";
 import { compareStrings, matches, rangeBounds } from "./range.js";
 
 interface Entry {
@@ -202,6 +203,6 @@ export class MemoryAdapter implements StorageAdapter {
   }
 
   #assertOpen(): void {
-    if (this.#closed) throw new Error("Storage adapter is closed");
+    if (this.#closed) throw new StorageError("closed", "Storage adapter is closed");
   }
 }

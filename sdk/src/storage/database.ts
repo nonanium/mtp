@@ -5,6 +5,7 @@ import type {
   StorageRange,
 } from "./adapter.js";
 import type { Definition, StorageEncryption } from "./definition.js";
+import { StorageError } from "./error.js";
 import { IndexedDBAdapter } from "./indexeddb.js";
 import { MemoryAdapter } from "./memory.js";
 import type { StorageObservable } from "./observable.js";
@@ -118,7 +119,7 @@ export class MTPDatabase implements StorageTransaction {
   }
 
   async #enqueue<T>(work: () => Promise<T>): Promise<T> {
-    if (this.#closed) throw new Error("Storage is closed");
+    if (this.#closed) throw new StorageError("closed", "Storage is closed");
     const result = this.#queue.then(work);
     this.#queue = result.then(
       () => {},

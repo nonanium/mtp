@@ -729,7 +729,11 @@ impl<S: SyncStore> Session<S> {
                 return rejected("too_large");
             }
             Some(bytes) => {
-                let limits = DecodeLimits::for_transport_message_size(bytes.len() as u64 + 4);
+                // A small container needs far more memory than its encoded size.
+                let limits = DecodeLimits {
+                    max_blob_size: bytes.len(),
+                    ..DecodeLimits::default()
+                };
                 match DataValue::try_from_bytes_with_limits(&bytes, limits) {
                     Ok(value) => WriteAction::Set(value),
                     Err(_) => return rejected("invalid_value"),

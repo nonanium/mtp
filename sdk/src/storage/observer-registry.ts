@@ -1,5 +1,6 @@
 import type { StorageCommit, StorageQuery } from "./adapter.js";
 import { equal } from "./equal.js";
+import { StorageError } from "./error.js";
 import {
   isolate,
   LOADING,
@@ -202,7 +203,7 @@ export class ObserverRegistry {
 
   #attach(observer: Observer): void {
     if (this.#closed) {
-      observer.snapshot = failure(observer, new Error("Storage is closed"));
+      observer.snapshot = failure(observer, new StorageError("closed", "Storage is closed"));
       return;
     }
 

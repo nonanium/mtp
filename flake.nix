@@ -114,6 +114,7 @@
             pnpm --dir sdk run test:boundary
             pnpm --dir sdk pack
             pnpm --filter mtp-web-client run build
+            pnpm --filter mtp-storage-app run build
           '';
         };
 

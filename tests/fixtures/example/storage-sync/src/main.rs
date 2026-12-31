@@ -1,8 +1,9 @@
 //! Reference application for storage sync on its own SQLite database.
 //!
-//! Run `cargo run -p storage-sync -- [port] [database]`, connect a browser
-//! client that calls `sync`, and edit the data with commands on stdin.
+//! Run `cargo run -p storage-sync -- [port] [database]`, start the browser client
+//! in `../storage-app`, and edit the data with commands on stdin.
 
+mod schema;
 mod store;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -10,13 +11,14 @@ use mtp::codec::DataValue;
 use mtp::crypto::{sha256, tls::generate_self_signed_cert};
 use mtp::host::HostConfig;
 use mtp::sync::{Change, RecordState, SyncServer};
+use mtp::type_map::TypeMap;
 use mtp::webserver::{MTPWebServer, WebMTPConnection, WebServerConfig};
 use std::net::{IpAddr, Ipv4Addr};
 use store::{ANYONE, Store};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const HELP: &str = "\
-set <scope> <type> <key> <text>       write a record
+set <scope> <type> <key> <text>       write a text record, with - as the key of a variable
 delete <scope> <type> <key>           delete a record everywhere
 prune <scope> <type> <key>            drop the server's copy, clients keep theirs
 grant <scope> <client|any> <generation>
@@ -54,6 +56,10 @@ async fn write(
     Ok(())
 }
 
+fn record_key(value: &str) -> &str {
+    if value == "-" { "" } else { value }
+}
+
 fn client_id(value: &str) -> Result<u64, Error> {
     match value {
         "any" => Ok(ANYONE),
@@ -65,14 +71,30 @@ async fn run(server: &SyncServer<Store>, line: &str) -> Result<(), Error> {
     let store = server.store();
     match line.splitn(5, ' ').collect::<Vec<_>>()[..] {
         ["set", scope, data_type, key, text] => {
-            let value = RecordState::Upsert(DataValue::Str(text.into()));
-            write(server, scope, data_type, key, value).await?;
+            let key = record_key(key);
+            let value = DataValue::Str(text.into());
+            schema::validate(data_type, key, &value, &TypeMap::v3_0())?;
+            write(server, scope, data_type, key, RecordState::Upsert(value)).await?;
         }
         ["delete", scope, data_type, key] => {
-            write(server, scope, data_type, key, RecordState::Deleted).await?;
+            write(
+                server,
+                scope,
+                data_type,
+                record_key(key),
+                RecordState::Deleted,
+            )
+            .await?;
         }
         ["prune", scope, data_type, key] => {
-            write(server, scope, data_type, key, RecordState::Pruned).await?;
+            write(
+                server,
+                scope,
+                data_type,
+                record_key(key),
+                RecordState::Pruned,
+            )
+            .await?;
         }
         ["grant", scope, client, generation] => {
             store
@@ -115,6 +137,14 @@ fn certificate_hash(pem: &[u8]) -> Result<String, Error> {
         .collect())
 }
 
+/// Use the dev shell's certificate, whose hash the browser client knows.
+fn certificate() -> Result<(Vec<u8>, Vec<u8>), Error> {
+    match (std::env::var("MTP_DEV_CERT"), std::env::var("MTP_DEV_KEY")) {
+        (Ok(certificate), Ok(key)) => Ok((std::fs::read(certificate)?, std::fs::read(key)?)),
+        _ => Ok(generate_self_signed_cert("localhost")?),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Error> {
     tracing_subscriber::fmt::init();
@@ -122,8 +152,10 @@ async fn main() -> Result<(), Error> {
     let port = arguments.next().map_or(Ok(8081), |port| port.parse())?;
     let database = arguments.next().unwrap_or("storage-sync.db".into());
 
-    let server = SyncServer::new(Store::open(&database)?);
-    let (certificate, key) = generate_self_signed_cert("localhost")?;
+    let store = Store::open(&database)?;
+    store.open_to_everyone("notes").await?;
+    let server = SyncServer::new(store);
+    let (certificate, key) = certificate()?;
     let hash = certificate_hash(&certificate)?;
     let config = HostConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port, certificate, key)
         .with_sync(server.clone());

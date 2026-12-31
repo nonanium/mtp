@@ -7,8 +7,11 @@ import {
   encode,
   isPinnedDeletion,
   migrate,
+  newerVersion,
+  parse,
   type Definition,
 } from "../storage/definition.js";
+import { errorMessage, StorageError } from "../storage/error.js";
 import type { StorageObservable } from "../storage/observable.js";
 import {
   RAW_OBSERVE,
@@ -72,9 +75,20 @@ export async function queueWrite(
   if (new TextEncoder().encode(key).length > 1024 || key.includes("\0"))
     throw new TypeError("Record keys must be at most 1024 bytes without NUL");
   if (input !== "delete") {
-    if (!serialized) encodeMTPDataValue(input.value as any);
-    else if (!(input.value instanceof Uint8Array))
-      throw new TypeError("Serialized values must be a Uint8Array");
+    if (serialized) {
+      if (!(input.value instanceof Uint8Array))
+        throw new TypeError("Serialized values must be a Uint8Array");
+    } else {
+      try {
+        encodeMTPDataValue(input.value as any);
+      } catch (cause) {
+        throw new StorageError(
+          "invalid_value",
+          `${type} cannot be sent: ${errorMessage(cause)}`,
+          { cause },
+        );
+      }
+    }
   }
   const id = crypto.randomUUID();
   const owner = clientIdentity(client);
@@ -85,7 +99,7 @@ export async function queueWrite(
     const unsettled = await unsettledWrites(batch, type, key);
     const shown = (await batch.read({ type, key }))[0];
     if (shown && shown.version > address.version)
-      throw new Error(`Newer storage version for ${type}`);
+      throw newerVersion(type);
 
     const write: StoredWrite = {
       id,
@@ -116,7 +130,8 @@ async function openState(
   scope: string,
 ): Promise<SyncState | undefined> {
   const state = await readSyncState(batch, scope);
-  if (state?.clearing) throw new Error(`Sync scope ${scope} is being cleared`);
+  if (state?.clearing)
+    throw new StorageError("clearing", `Sync scope ${scope} is being cleared`);
   return state;
 }
 
@@ -235,7 +250,7 @@ export async function prepareWrite(
       record.version,
       serialized ? structuredClone(stored) : stored,
     );
-    await definition.schema.parseAsync(structuredClone(input));
+    await parse(definition, structuredClone(input));
     const value = serialized
       ? (stored as Uint8Array)
       : encodeMTPDataValue(input as any, undefined, client.dictionaryIdentity?.version);
@@ -243,7 +258,7 @@ export async function prepareWrite(
       ? { blocked: "too_large" }
       : { value };
   } catch (error) {
-    return { blocked: error instanceof Error ? error.message : String(error) };
+    return { blocked: errorMessage(error) };
   }
 }
 

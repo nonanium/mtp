@@ -10,6 +10,7 @@ export * from "./subscription.js";
 export * from "./protected.js";
 export * from "./media.js";
 export {
+  encodeMTPDataValue,
   mergeDataValues,
   mergeDataValuesDetailed,
   mergePayloadFrom,

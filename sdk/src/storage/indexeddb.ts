@@ -5,6 +5,7 @@ import type {
   StorageQuery,
   StoredRecord,
 } from "./adapter.js";
+import { StorageError } from "./error.js";
 import { matches, rangeBounds } from "./range.js";
 
 const RECORDS = "records";
@@ -275,7 +276,7 @@ export class IndexedDBAdapter implements StorageAdapter {
   }
 
   #open(): Promise<IDBDatabase> {
-    if (this.#closed) throw new Error("Storage adapter is closed");
+    if (this.#closed) throw new StorageError("closed", "Storage adapter is closed");
     if (this.#database) return this.#database;
 
     const opening = new Promise<IDBDatabase>((resolve, reject) => {
