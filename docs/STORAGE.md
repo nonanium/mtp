@@ -131,13 +131,17 @@ resubscribes and reloads on every render.
 - All snapshots of durable and cache data in a store come from one revision, so
   another tab's transaction never appears half applied. `IndexedDBAdapter`
   announces revisions and changed addresses, not stored values, over
-  `BroadcastChannel`. A missed message is caught up on the next refresh of such data.
-  Custom adapters without `watch` see outside changes only then.
+  `BroadcastChannel`. A missed message is caught up when the store next reads or
+  writes such data. Custom adapters without `watch` see outside changes only
+  then. If the database is deleted, observers reload.
 - Ephemeral changes stay in their store and appear together with the persistent
   changes of the same transaction.
 - Schema, migration and decryption errors during decoding affect only their
   observer. Failed observers retry on the next refresh. Refresh errors never
-  reject writes.
+  reject writes, and writes by other tabs only delay a refresh. Migrated values
+  appear even if saving them fails. A refresh waits for all its reads, so
+  schemas, migrations and `decrypt` must settle: reject when a key is locked
+  instead of waiting for it.
 - When the last subscriber leaves, the store releases its observer and resets
   its snapshot to `loading`. `close()` freezes existing observers on their last
   snapshot; starting a new observation after close reports an error.

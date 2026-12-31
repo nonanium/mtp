@@ -1,6 +1,7 @@
 import type { StorageCommit, StorageQuery } from "./adapter.js";
 import { equal } from "./equal.js";
 import {
+  isolate,
   LOADING,
   Subscribers,
   type StorageObservable,
@@ -21,6 +22,8 @@ interface Observer {
   readonly read: (tx: StorageTransaction) => Promise<unknown>;
   readonly notify: () => void;
   snapshot: StorageSnapshot<unknown>;
+  // The revision that last made it stale, if known.
+  invalidatedAt?: number;
 }
 
 function failure(
@@ -43,8 +46,13 @@ export class ObserverRegistry {
   readonly #active = new Set<Observer>();
   // Observers to read in the next refresh. All other persistent ones are current as of #seen.
   readonly #stale = new Set<Observer>();
+  // Results of the running read. Observers that leave are dropped, so a slow read keeps none of their data.
+  readonly #results = new Map<Observer, StorageSnapshot<unknown>>();
   #seen = -1;
-  #generation = 0;
+  // Counts reports of unknown changes. They can mean a recreated database, where revisions repeat.
+  #reset = 0;
+  // Counts commits with ephemeral changes, which have no revision to compare across refreshes.
+  #ephemeralCommits = 0;
   #requested = false;
   #running = false;
   #closed = false;
@@ -58,7 +66,11 @@ export class ObserverRegistry {
         tx: StorageTransaction;
       };
       committing: () => Promise<void> | undefined;
-      migrate: (persistent: Batch, ephemeral: Batch) => Promise<void>;
+      migrate: (
+        persistent: Batch,
+        ephemeral: Batch,
+        current: () => boolean,
+      ) => Promise<boolean>;
       watch: (
         listener: (commit?: StorageCommit) => void,
       ) => (() => void) | undefined;
@@ -94,11 +106,26 @@ export class ObserverRegistry {
     };
   }
 
-  committed(persistent?: StorageCommit, ephemeral?: StorageCommit): void {
-    if (this.#closed || (!persistent && !ephemeral)) return;
-    if (persistent && persistent.revision > this.#seen)
-      this.#advance(persistent);
-    if (ephemeral) this.#mark(false, ephemeral.changes);
+  /** Handles a local transaction. The revision is the persistent one it read, if any. */
+  committed(
+    revision: number | undefined,
+    persistent?: StorageCommit,
+    ephemeral?: StorageCommit,
+  ): void {
+    if (this.#closed) return;
+
+    if (persistent) {
+      if (persistent.revision > this.#seen) this.#advance(persistent);
+    } else if (revision !== undefined && revision > this.#seen) {
+      // The caller now knows of a commit that has not been reported yet, and may base ephemeral changes on it.
+      this.#mark(true, undefined, revision);
+      this.#seen = revision;
+    }
+    if (ephemeral) {
+      this.#ephemeralCommits++;
+      this.#mark(false, ephemeral.changes);
+    }
+
     this.#invalidate();
   }
 
@@ -106,6 +133,7 @@ export class ObserverRegistry {
   readonly report = (commit?: StorageCommit): void => {
     if (this.#closed) return;
     if (!commit) {
+      this.#reset++;
       this.#seen = -1;
       this.#mark(true);
     } else if (commit.revision > this.#seen) this.#advance(commit);
@@ -123,6 +151,12 @@ export class ObserverRegistry {
             if (!this.#closed && this.#stale.size) await this.#read();
           });
         } catch (error) {
+          if (error instanceof Conflict) {
+            // Other writers only delay a refresh. Let them and their reports through, then go on.
+            this.#requested = true;
+            await new Promise((resolve) => setTimeout(resolve));
+            continue;
+          }
           this.#publish(
             [...this.#stale].map((observer) => [
               observer,
@@ -156,8 +190,14 @@ export class ObserverRegistry {
     this.#closed = true;
     this.#active.clear();
     this.#stale.clear();
-    this.#unwatch?.();
+    this.#results.clear();
+    this.#release();
+  }
+
+  #release(): void {
+    const unwatch = this.#unwatch;
     this.#unwatch = undefined;
+    if (unwatch) isolate(unwatch);
   }
 
   #attach(observer: Observer): void {
@@ -177,14 +217,12 @@ export class ObserverRegistry {
   #detach(observer: Observer): void {
     this.#active.delete(observer);
     this.#stale.delete(observer);
-    if (this.#active.size > 0) return;
-
-    this.#unwatch?.();
-    this.#unwatch = undefined;
+    this.#results.delete(observer);
+    observer.snapshot = LOADING;
+    if (this.#active.size === 0) this.#release();
   }
 
   #invalidate(): void {
-    this.#generation++;
     if (!this.#stale.size) return;
     this.#requested = true;
     if (this.#running) return;
@@ -192,19 +230,29 @@ export class ObserverRegistry {
     queueMicrotask(() => void this.#refresh());
   }
 
-  #mark(persistent: boolean, changes?: StorageCommit["changes"]): void {
+  #mark(
+    persistent: boolean,
+    changes?: StorageCommit["changes"],
+    revision?: number,
+  ): void {
     for (const observer of this.#active) {
       if (
         observer.persistent === persistent &&
         (!changes || changes.some((change) => matches(change, observer.query)))
-      )
+      ) {
+        observer.invalidatedAt = revision;
         this.#stale.add(observer);
+      }
     }
   }
 
   #advance({ revision, changes }: StorageCommit): void {
     // After a gap, the missed commits may have changed anything.
-    this.#mark(true, revision === this.#seen + 1 ? changes : undefined);
+    this.#mark(
+      true,
+      revision === this.#seen + 1 ? changes : undefined,
+      revision,
+    );
     this.#seen = revision;
   }
 
@@ -214,9 +262,10 @@ export class ObserverRegistry {
       await commit.catch(() => {});
     if (this.#closed) return;
 
-    const generation = this.#generation;
+    const reset = this.#reset;
     const seen = this.#seen;
-    const results = new Map<Observer, StorageSnapshot<unknown>>();
+    const ephemeralCommits = this.#ephemeralCommits;
+    const results = this.#results;
     const { persistent, ephemeral, tx } = this.database.begin();
     let conflicted = false;
 
@@ -224,6 +273,7 @@ export class ObserverRegistry {
       results.set(observer, observer.snapshot);
       try {
         const value = await observer.read(tx);
+        if (!this.#active.has(observer)) return;
         const { snapshot } = observer;
         results.set(
           observer,
@@ -233,7 +283,8 @@ export class ObserverRegistry {
         );
       } catch (error) {
         if (error instanceof Conflict) conflicted = true;
-        else results.set(observer, failure(observer, error));
+        else if (this.#active.has(observer))
+          results.set(observer, failure(observer, error));
       }
     };
 
@@ -248,48 +299,64 @@ export class ObserverRegistry {
       // Reads at the starting revision stay consistent, and newer commits only leave observers stale.
       const { revision = seen } = persistent;
       if (revision !== seen) {
-        // A missed report or a recreated database can invalidate the other persistent snapshots.
-        if (generation === this.#generation)
-          await Promise.all(
-            [...this.#active]
-              .filter(
-                (observer) => observer.persistent && !results.has(observer),
-              )
-              .map(load),
-          );
-        if (this.#closed) return;
+        // Every visible persistent value must be from this revision: read now, or unaffected by all commits up to it.
+        const outdated = [...this.#active].some(
+          (observer) =>
+            observer.persistent &&
+            observer.snapshot.status === "ready" &&
+            !results.has(observer) &&
+            (revision < seen ||
+              revision > this.#seen ||
+              this.#stale.has(observer)),
+        );
+        // The revision may also include a local transaction whose ephemeral changes were not read.
         if (
-          conflicted ||
-          generation !== this.#generation ||
+          outdated ||
+          ephemeralCommits !== this.#ephemeralCommits ||
           this.database.committing()
-        )
+        ) {
+          // Read everything together next time.
+          this.#mark(true);
           throw new Conflict();
-        this.#seen = revision;
+        }
+        if (reset === this.#reset && (revision < seen || revision > this.#seen))
+          this.#seen = revision;
       }
 
       if (persistent.changes.size || ephemeral.changes.size) {
-        if (![...results.keys()].some((observer) => this.#active.has(observer)))
-          return;
-        // Losing to another writer only delays persisting, because the migrated values are still consistent.
+        if (!results.size) return;
+        // Failing to persist, such as when the disk is full, leaves the migrated values just as consistent.
         const persisted = await this.database
-          .migrate(persistent, ephemeral)
-          .then(
-            () => true,
-            (error) => {
-              if (error instanceof Conflict) return false;
-              throw error;
-            },
-          );
+          .migrate(
+            persistent,
+            ephemeral,
+            () => reset === this.#reset && results.size > 0,
+          )
+          .catch(() => false);
         // Persisted migrations are a new revision; reload before notifying.
         if (persisted) throw new Conflict();
       }
 
+      // Reports for the revision already read do not need a second decode.
+      if (persistent.revision !== undefined && reset === this.#reset) {
+        for (const [observer, snapshot] of results) {
+          if (
+            snapshot.status === "ready" &&
+            observer.persistent &&
+            observer.invalidatedAt !== undefined &&
+            observer.invalidatedAt <= persistent.revision
+          )
+            this.#stale.delete(observer);
+        }
+      }
       this.#publish(results);
     } catch (error) {
       for (const observer of results.keys()) {
         if (this.#active.has(observer)) this.#stale.add(observer);
       }
       throw error;
+    } finally {
+      results.clear();
     }
   }
 }

@@ -28,7 +28,8 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
 
 export class IndexedDBAdapter implements StorageAdapter {
   readonly #name: string;
-  readonly #unwatch = new Set<() => void>();
+  // Listeners by the function that removes them.
+  readonly #watchers = new Map<() => void, (commit?: StorageCommit) => void>();
   #database: Promise<IDBDatabase> | undefined;
   #channel: BroadcastChannel | undefined;
   #closed = false;
@@ -197,16 +198,16 @@ export class IndexedDBAdapter implements StorageAdapter {
     const unwatch = () => {
       channel?.removeEventListener("message", onMessage);
       globalThis.removeEventListener?.("pageshow", onPageShow);
-      this.#unwatch.delete(unwatch);
-      if (!this.#unwatch.size) this.#disconnect();
+      this.#watchers.delete(unwatch);
+      if (!this.#watchers.size) this.#disconnect();
     };
-    this.#unwatch.add(unwatch);
+    this.#watchers.set(unwatch, listener);
     return unwatch;
   }
 
   close(): void {
     this.#closed = true;
-    for (const unwatch of this.#unwatch) unwatch();
+    for (const unwatch of this.#watchers.keys()) unwatch();
     this.#disconnect();
     // Operations already waiting for the database start their transactions before this closes it.
     this.#database?.then(
@@ -227,13 +228,18 @@ export class IndexedDBAdapter implements StorageAdapter {
     this.#channel = undefined;
   }
 
+  /** Reports that the database may be gone, which restarts its revisions. */
+  #reset(): void {
+    for (const listener of [...this.#watchers.values()]) listener();
+  }
+
   #post(scope: string, commit: StorageCommit): void {
     try {
       this.#connect()?.postMessage({ scope, ...commit });
     } catch {
       // The data is already committed, so a failed post must not reject the operation.
     }
-    if (!this.#unwatch.size) this.#disconnect();
+    if (!this.#watchers.size) this.#disconnect();
   }
 
   #open(): Promise<IDBDatabase> {
@@ -256,12 +262,15 @@ export class IndexedDBAdapter implements StorageAdapter {
         const database = request.result;
 
         // Release the connection so another tab can upgrade or delete the database.
-        database.onversionchange = () => {
+        database.onversionchange = ({ newVersion }) => {
           database.close();
           this.#database = undefined;
+          if (newVersion === null) this.#reset();
         };
+        // The browser closes the connection when the user clears site data.
         database.onclose = () => {
           this.#database = undefined;
+          this.#reset();
         };
         resolve(database);
       };

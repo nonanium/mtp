@@ -35,11 +35,13 @@ export class MTPDatabase implements StorageTransaction {
     this.#observers = new ObserverRegistry({
       begin: () => this.#begin(),
       committing: () => this.#committing,
-      migrate: (persistent, ephemeral) =>
+      migrate: (persistent, ephemeral, current) =>
         this.#enqueue(async () => {
           // Refreshes read outside the write queue; validate memory before writing to disk.
           await ephemeral.check();
+          if (!current()) return false;
           await this.#commit(persistent, ephemeral);
+          return true;
         }),
       watch: (listener) => this.#adapter.watch?.(this.#scope, listener),
     });
@@ -122,12 +124,16 @@ export class MTPDatabase implements StorageTransaction {
     const apply = async () => {
       const disk = await persistent.commit();
       const local = await ephemeral.commit();
-      this.#observers.committed(disk, local);
+      this.#observers.committed(persistent.revision, disk, local);
     };
 
     const commit = apply();
-    if (persistent.changes.size || ephemeral.changes.size)
-      this.#committing = commit;
+    if (!persistent.changes.size && !ephemeral.changes.size) return commit;
+    await this.#trackCommit(commit);
+  }
+
+  async #trackCommit(commit: Promise<void>): Promise<void> {
+    this.#committing = commit;
     try {
       await commit;
     } finally {
@@ -148,9 +154,12 @@ export class MTPDatabase implements StorageTransaction {
   }
 
   clearCache() {
-    return this.#enqueue(async () => {
-      const commit = await this.#adapter.clearCache(this.#scope);
-      if (commit !== null) this.#observers.report(commit || undefined);
+    return this.#enqueue(() => {
+      const apply = async () => {
+        const commit = await this.#adapter.clearCache(this.#scope);
+        if (commit !== null) this.#observers.report(commit || undefined);
+      };
+      return this.#trackCommit(apply());
     });
   }
 

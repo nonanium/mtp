@@ -16,7 +16,26 @@ export interface StorageObservable<T> {
 
 export const LOADING = { status: "loading" } as const;
 
-/** Tracks listeners, calling start for the first one and stop after the last one leaves. */
+/** Runs a callback so that its error is reported without interrupting the caller. */
+export function isolate(callback: () => void): void {
+  try {
+    callback();
+  } catch (error) {
+    queueMicrotask(() => {
+      throw error;
+    });
+  }
+}
+
+function once(callback: (() => void) | undefined): () => void {
+  return () => {
+    const run = callback;
+    callback = undefined;
+    run?.();
+  };
+}
+
+/** Tracks listeners, calling start for the first one and stop after the last one leaves or start fails. */
 export class Subscribers {
   readonly #active = new Set<{ listener: () => void }>();
   readonly #start: () => void;
@@ -33,10 +52,18 @@ export class Subscribers {
     this.#active.add(entry);
     if (!this.#started) {
       this.#started = true;
-      this.#start();
+      try {
+        this.#start();
+      } catch (error) {
+        // The caller gets no unsubscribe function, so undo everything here.
+        this.#active.delete(entry);
+        this.#started = false;
+        this.#stop();
+        throw error;
+      }
     }
 
-    return () => {
+    return once(() => {
       if (!this.#active.delete(entry) || this.#active.size > 0) return;
 
       // Frameworks can replace the last listener synchronously, which should not reload the value.
@@ -45,20 +72,12 @@ export class Subscribers {
         this.#started = false;
         this.#stop();
       });
-    };
+    });
   }
 
   notify(): void {
     for (const entry of [...this.#active]) {
-      if (!this.#active.has(entry)) continue;
-      try {
-        entry.listener();
-      } catch (error) {
-        // Report the error without skipping the remaining listeners.
-        queueMicrotask(() => {
-          throw error;
-        });
-      }
+      if (this.#active.has(entry)) isolate(entry.listener);
     }
   }
 }
