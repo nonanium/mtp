@@ -157,6 +157,9 @@ impl<S: SyncStore> SyncService for SyncServer<S> {
         if !self.inner.store.writable().is_empty() {
             names.push(capabilities::SYNC_WRITE.to_owned());
         }
+        if !self.inner.store.windowed().is_empty() {
+            names.push(capabilities::SYNC_WINDOW.to_owned());
+        }
         names
     }
 

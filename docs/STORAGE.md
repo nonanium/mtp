@@ -63,6 +63,7 @@ different storage location. Declare each type once per storage.
 | `key` | None | Collections only. String field with the record key. Without it, call `set(key, value)`. |
 | `indexes` | None | Collections only. Functions that return a string to query by. |
 | `maxRecords` | None | `cache` collections only. |
+| `window` | None | Synced collections only. Keep the newest records and [load older ones on demand](./SYNC.md#load-older-records-on-demand). |
 
 `set` validates and stores structured-cloneable **input**, so even transforming
 schemas can parse it on every read. Do not pass extra sensitive fields expecting
@@ -212,12 +213,12 @@ unchanged.
 | `closed` | The storage was closed. |
 | `sync_ended` | The server refused access or the identity changed. |
 | `connection` | A sync request failed or timed out. |
-| `unavailable` | The server could not serve a sync request right now. |
+| `unavailable` | The server could not serve a sync request right now, or does not offer it. |
 | `invalid_request` | The server does not accept the scope, a type or the message size. |
 | `protocol` | Client and server do not follow the same sync protocol. |
 
 The last four appear in the [sync status](./SYNC.md#status-and-diagnostics),
-where they are retried. They do not reject reads or writes.
+where they are retried. They do not reject reads or writes, only `loadOlder`.
 
 ## Encryption at rest
 

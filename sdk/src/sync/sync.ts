@@ -10,6 +10,7 @@ import type { Definition } from "../storage/definition.js";
 import { derived } from "../storage/derived.js";
 import { errorMessage, StorageError } from "../storage/error.js";
 import {
+  constant,
   isolate,
   type StorageObservable,
   type StorageSnapshot,
@@ -31,9 +32,11 @@ import {
   loadState,
   restart,
   Superseded,
+  unloadOlder,
   type SyncRecord,
   type SyncState,
 } from "./state.js";
+import { compareKeys, observeWindow } from "./window.js";
 import {
   confirmWrite,
   discardWrite,
@@ -49,6 +52,9 @@ import {
 
 const CAPABILITY = "sync/1";
 const WRITE_CAPABILITY = "sync-write/1";
+const WINDOW_CAPABILITY = "sync-window/1";
+// Records to ask for when a window reaches back to a key. The server may send fewer.
+const PAGE_RECORDS = 128;
 // Writes sent before the server's own changes get a turn.
 const WRITE_BURST = 32;
 const FRAME_TYPE = "StorageSync";
@@ -63,6 +69,7 @@ const PROTECTED_KINDS = [0x0a, 0x0b];
 const REPLIES = {
   subscribe: "subscribed",
   snapshot: "snapshot",
+  older: "older",
   changes: "changes",
   acknowledge: "acknowledged",
   write: "written",
@@ -78,9 +85,15 @@ type SyncRequest = (
   before?: () => Promise<unknown>,
 ) => Promise<unknown[]>;
 
+type Commit = (
+  expected: SyncState,
+  next: SyncState,
+  records: SyncRecord[],
+) => Promise<SyncState>;
+
 export type SyncStatus =
   | { readonly state: "offline" }
-  /** The connected server does not offer sync. */
+  /** The connected server does not offer sync, or not for a `window`. */
   | { readonly state: "unsupported" }
   | { readonly state: "syncing" }
   /** Every change the server announced is stored. */
@@ -155,6 +168,16 @@ export interface StorageSync {
     definition: D,
     ...key: Key<D>
   ): StorageObservable<RecordState | undefined>;
+  /**
+   * Loads older records of a definition with a `window`, as many as the window
+   * holds by default. Resolves once they are stored, or when there are none.
+   * Rejects while offline. Calls during a running load join it.
+   */
+  loadOlder(definition: Definition, count?: number): Promise<void>;
+  /** Keeps only the newest records of the `window` again. */
+  unloadOlder(definition: Definition): Promise<void>;
+  /** Observes whether the server may have older records that are not loaded. */
+  hasOlder(definition: Definition): StorageObservable<boolean>;
   /** Tries a blocked write again, or queues a rejected one as a new write. */
   retry(id: string): Promise<void>;
   /** Drops a queued, blocked or rejected write and its local value. */
@@ -248,12 +271,46 @@ function validate({ scope, definitions, writable = [] }: SyncOptions): {
   };
 }
 
+/** Records a new snapshot would bring, or infinity if that is not known. */
+function snapshotSize(
+  definitions: ReadonlyMap<string, Definition>,
+  { windows }: SyncState,
+): number {
+  if (!windows) return Infinity;
+  return [...definitions.values()].reduce((sum, { type, kind }) => {
+    const window = windows[type];
+    if (window) return window.expanded ? Infinity : sum + window.size;
+    return kind === "variable" ? sum + 1 : Infinity;
+  }, 0);
+}
+
+interface OlderRequest {
+  readonly type: string;
+  remaining: number;
+  readonly promise: Promise<void>;
+  readonly resolve: () => void;
+  readonly reject: (error: unknown) => void;
+}
+
+function createRequest(type: string, remaining: number): OlderRequest {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((...settle) => {
+    [resolve, reject] = settle;
+  });
+  return { type, remaining, promise, resolve, reject };
+}
+
 class SyncRunner {
   readonly #client: MTPClient<any>;
   readonly #database: MTPDatabase;
   readonly #scope: string;
   readonly #definitions: Map<string, Definition>;
   readonly #writable: Map<string, Definition>;
+  // Types of which only recent records are kept.
+  readonly #windowed: string[];
+  // Running requests for older records by type.
+  readonly #older = new Map<string, OlderRequest>();
   readonly #lock?: QueueLock;
   // Set when a write may be ready to send.
   #queued = true;
@@ -289,6 +346,9 @@ class SyncRunner {
     this.#scope = scope;
     this.#definitions = definitions;
     this.#writable = writable;
+    this.#windowed = [...definitions.values()]
+      .filter(({ window }) => window !== undefined)
+      .map(({ type }) => type);
     this.writes = observeQueue(database, scope, definitions) as StorageObservable<
       QueuedWrite[]
     >;
@@ -358,22 +418,72 @@ class SyncRunner {
   }
 
   recordState<D extends Definition>(
-    { type, kind }: D,
+    definition: D,
     ...keys: string[]
   ): StorageObservable<RecordState | undefined> {
+    const { type, kind, window } = definition;
     const key = kind === "variable" ? "" : keys[0];
     return derived(
       [
         observeRecord(this.#database, this.#scope, type, key),
         observeAddress(this.#database, type, key),
         this.#live,
+        window === undefined
+          ? constant({ from: null })
+          : observeWindow(this.#database, this.#scope, definition),
       ],
-      (stored, writes, live) => {
+      (stored, writes, live, loaded) => {
         if (writes.some(({ state }) => state !== "rejected")) return "pending";
         if (writes.length) return "rejected";
-        return stored === "synced" && !live ? "cached" : stored;
+        if (stored) return stored === "synced" && !live ? "cached" : stored;
+        return loaded && (loaded.from === null || compareKeys(key, loaded.from) >= 0)
+          ? undefined
+          : "not_loaded";
       },
     );
+  }
+
+  async loadOlder(definition: Definition, count?: number): Promise<void> {
+    const { type, window } = this.#own(definition);
+    if (window === undefined) return;
+    const remaining = count ?? window;
+    if (!Number.isSafeInteger(remaining) || remaining < 1)
+      throw new RangeError("Invalid number of records");
+    if (this.#closed || this.#status.state === "ended")
+      throw new StorageError(this.#closed ? "closed" : "sync_ended", "Sync has ended");
+    if (this.#client.state !== ConnectionState.Connected)
+      throw new StorageError("connection", "Older records need a connection");
+
+    let request = this.#older.get(type);
+    if (!request) {
+      request = createRequest(type, remaining);
+      this.#older.set(type, request);
+      this.#wake();
+    }
+    return request.promise;
+  }
+
+  async unloadOlder(definition: Definition): Promise<void> {
+    await unloadOlder(this.#database, this.#scope, this.#own(definition).type);
+  }
+
+  hasOlder(definition: Definition): StorageObservable<boolean> {
+    if (this.#own(definition).window === undefined) return constant(false);
+    return derived(
+      [observeWindow(this.#database, this.#scope, definition)],
+      (loaded) => loaded === null || loaded.from !== null,
+    );
+  }
+
+  #own(definition: Definition): Definition {
+    if (this.#definitions.get(definition.type) !== definition)
+      throw new TypeError(`${definition.type} is not synced in this scope`);
+    return definition;
+  }
+
+  #failOlder(error: unknown): void {
+    for (const { reject } of this.#older.values()) reject(error);
+    this.#older.clear();
   }
 
   retry(id: string): Promise<void> {
@@ -454,13 +564,22 @@ class SyncRunner {
         if (this.#client.state !== ConnectionState.Connected) {
           const ready = this.#sleep();
           this.#report({ state: "offline" });
+          this.#failOlder(new StorageError("connection", "The connection was lost"));
           retry = MIN_RETRY_MS;
           await ready;
           continue;
         }
-        if (!this.#client.capabilities.includes(CAPABILITY)) {
+        const { capabilities } = this.#client;
+        if (
+          !capabilities.includes(CAPABILITY) ||
+          // Loading everything instead could be far more than the app expects.
+          (this.#windowed.length && !capabilities.includes(WINDOW_CAPABILITY))
+        ) {
           const ready = this.#sleep();
           this.#report({ state: "unsupported" });
+          this.#failOlder(
+            new StorageError("unavailable", "The server does not offer older records"),
+          );
           await ready;
           continue;
         }
@@ -472,6 +591,7 @@ class SyncRunner {
         } catch (error) {
           if (error instanceof Ended) {
             this.#report({ state: "ended", reason: error.reason });
+            this.#failOlder(new StorageError("sync_ended", error.message));
             return;
           }
           if (error instanceof Superseded || error instanceof Disconnected)
@@ -479,6 +599,7 @@ class SyncRunner {
           if (this.#closed || connection !== this.#connection) continue;
           const ready = this.#sleep(retry);
           this.#report({ state: "error", error });
+          this.#failOlder(error);
           await ready;
           retry = Math.min(retry * 2, MAX_RETRY_MS);
         }
@@ -488,6 +609,7 @@ class SyncRunner {
       unwatch();
       unobserve();
       this.#lock?.close();
+      this.#failOlder(new StorageError("closed", "Sync has ended"));
     }
   }
 
@@ -594,6 +716,7 @@ class SyncRunner {
       expected: SyncState,
       next: SyncState,
       records?: SyncRecord[],
+      source?: "page" | "changes",
     ) => {
       const state = await commitState(
         this.#database,
@@ -603,6 +726,7 @@ class SyncRunner {
         next,
         check,
         records,
+        source,
       );
       this.#revision = state.revision;
       return state;
@@ -662,8 +786,10 @@ class SyncRunner {
         state.replica,
         state.types,
         state.generation,
-        state.revision,
+        // A complete snapshot can still be missing windows, which are not acknowledged.
+        state.revision ?? (state.snapshot?.after === null ? state.snapshot.base : null),
         this.#client.maxMessageSize,
+        ...(this.#windowed.length ? [this.#windowed] : []),
       ], () => commit(state, state));
       if (typeof generation !== "string" || !generation)
         throw new StorageError("protocol", "Sync server sent an invalid generation");
@@ -672,6 +798,12 @@ class SyncRunner {
       this.#head = Math.max(this.#head, revision(head));
       if (state.generation === null)
         state = await commit(state, { ...state, generation });
+      // After a long absence, load what is recent instead of replaying everything missed.
+      if (
+        state.revision !== null &&
+        this.#head - state.revision > snapshotSize(this.#definitions, state)
+      )
+        state = await commit(state, restart(state));
 
       // The server repeats the acknowledgement of a cursor it is subscribed with.
       let acknowledged = state.revision ?? 0;
@@ -702,12 +834,15 @@ class SyncRunner {
             await finish();
             continue;
           }
-          if (poll || state.revision < this.#head) {
-            const [after, through, latest, records] = await send("changes", [state.revision]);
+          const [older] = this.#older.values();
+          if (older) state = await this.#loadPage(older, state, send, commit);
+          const cursor: number = state.revision!;
+          if (poll || cursor < this.#head) {
+            const [after, through, latest, records] = await send("changes", [cursor]);
             const throughRevision = revision(through);
             const latestRevision = revision(latest);
             if (
-              after !== state.revision || throughRevision < after ||
+              after !== cursor || throughRevision < after ||
               throughRevision > latestRevision || (throughRevision === after && after < latestRevision)
             )
               throw new StorageError("protocol", "Sync server sent changes out of order");
@@ -717,11 +852,12 @@ class SyncRunner {
                 state,
                 { ...state, revision: throughRevision },
                 parseRecords(this.#client, records),
+                "changes",
               );
             poll = false;
             continue;
           }
-          if (writes && this.#queued) continue;
+          if ((writes && this.#queued) || this.#older.size) continue;
         } catch (error) {
           if (!(error instanceof SnapshotRequired)) throw error;
           await commit(state, restart(state));
@@ -737,7 +873,7 @@ class SyncRunner {
         await ready;
         check();
         await commit(state, state);
-        poll = state.revision >= this.#head;
+        poll = state.revision! >= this.#head;
         if (writes && poll) this.#queued = true;
       }
     } catch (error) {
@@ -756,16 +892,115 @@ class SyncRunner {
     }
   }
 
+  /** Requests records of a windowed type, newest first, and checks the page. */
+  async #readOlder(
+    state: SyncState,
+    type: string,
+    before: string | null,
+    limit: number,
+    request: SyncRequest,
+  ): Promise<{ head: number; last: string | null; records: SyncRecord[] }> {
+    const [at, complete, values] = await request("older", [type, before, limit]);
+    const head = revision(at);
+    const records = parseRecords(this.#client, values);
+    let last = before;
+    for (const { type: received, key, change } of records) {
+      if (
+        received !== type || change === "deleted" ||
+        (last !== null && compareKeys(key, last) >= 0)
+      )
+        throw new StorageError("protocol", "Sync server sent invalid older records");
+      last = key;
+    }
+    if (
+      typeof complete !== "boolean" || (!complete && !records.length) ||
+      // Changes up to the cursor are not repeated, so the page must include them.
+      head < (state.revision ?? state.snapshot?.base ?? 0)
+    )
+      throw new StorageError("protocol", "Sync server sent an invalid older page");
+    return { head, last: complete ? null : last, records };
+  }
+
+  /** Loads one page of a request. A failure that only concerns the page ends the request. */
+  async #loadPage(
+    older: OlderRequest,
+    state: SyncState,
+    request: SyncRequest,
+    commit: Commit,
+  ): Promise<SyncState> {
+    const { type } = older;
+    const window = state.windows![type];
+    try {
+      if (window.from === null) {
+        // The app or another tab may have unloaded records since.
+        await commit(state, state, []);
+      } else {
+        const { head, last, records } = await this.#readOlder(
+          state,
+          type,
+          window.from,
+          older.remaining,
+          request,
+        );
+        const windows = {
+          ...state.windows,
+          [type]: { ...window, from: last, expanded: true },
+        };
+        state = await commit(state, { ...state, windows }, records);
+        this.#head = Math.max(this.#head, head);
+        older.remaining -= records.length;
+        if (last !== null && older.remaining > 0) return state;
+      }
+      older.resolve();
+    } catch (error) {
+      if (!(error instanceof StorageError) || error.code === "connection") throw error;
+      older.reject(error);
+    }
+    this.#older.delete(type);
+    return state;
+  }
+
+  /** Loads the next page of a window in a new snapshot. */
+  async #fillWindow(
+    state: SyncState,
+    type: string,
+    request: SyncRequest,
+    commit: Commit,
+  ): Promise<SyncState> {
+    const window = state.windows![type];
+    const { count, before } = window.fill!;
+    const { last, records } = await this.#readOlder(
+      state,
+      type,
+      before,
+      window.expanded ? PAGE_RECORDS : Math.max(1, window.size - count),
+      request,
+    );
+    const loaded = count + records.length;
+    const full = window.expanded
+      ? window.from !== null && last !== null && compareKeys(last, window.from) <= 0
+      : loaded >= window.size;
+    const next =
+      last === null || full
+        ? { ...window, from: last, fill: null }
+        : { ...window, fill: { count: loaded, before: last } };
+    return commit(
+      state,
+      { ...state, windows: { ...state.windows, [type]: next } },
+      records,
+    );
+  }
+
   async #snapshot(
     state: SyncState,
     request: SyncRequest,
-    commit: (
-      expected: SyncState,
-      next: SyncState,
-      records: SyncRecord[],
-    ) => Promise<SyncState>,
+    commit: Commit,
   ): Promise<SyncState> {
     const progress = state.snapshot;
+    // The first page fixes the base. Recent records come next, before the other types.
+    const unfilled = this.#windowed.find((type) => state.windows![type].fill);
+    if (progress && unfilled !== undefined)
+      return this.#fillWindow(state, unfilled, request, commit);
     const [base, complete, values] = await request("snapshot", [
       progress?.base ?? null,
       ...(progress?.after ?? [null, null]),

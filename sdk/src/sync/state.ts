@@ -28,9 +28,17 @@ import {
   unsettledWrites,
 } from "./overlay.js";
 import { readQueue, readState, removeWrite } from "./queue.js";
+import {
+  createWindows,
+  isLoaded,
+  refill,
+  sameSizes,
+  trim,
+  type SyncWindows,
+} from "./window.js";
 
-const STATE_TYPE = "\0sync";
-const CACHE_TYPE = "\0sync-cache";
+export const STATE_TYPE = "\0sync";
+export const CACHE_TYPE = "\0sync-cache";
 // Records removed per storage transaction.
 const SWEEP_RECORDS = 128;
 
@@ -49,6 +57,8 @@ export interface SyncState {
   revision: number | null;
   // Where to continue an incomplete snapshot. Without a position, only the sweep is left.
   snapshot: { base: number; after: [type: string, key: string] | null } | null;
+  // Loaded part of each type that keeps only recent records. Missing without such types.
+  windows?: SyncWindows;
   // An interrupted clear must finish before this scope can be subscribed again.
   clearing?: true;
 }
@@ -112,6 +122,7 @@ export function restart(state: SyncState): SyncState {
     epoch: crypto.randomUUID(),
     revision: null,
     snapshot: null,
+    ...(state.windows ? { windows: refill(state.windows) } : {}),
   };
 }
 
@@ -132,9 +143,11 @@ export async function loadState(
       const cache = hasCache(definitions);
       if (
         stored && equal(stored.types, types) &&
+        sameSizes(stored.windows, definitions) &&
         (!cache || await cacheMatches(batch, scope, stored.replica))
       ) return stored;
 
+      const windows = createWindows(definitions);
       const state: SyncState = {
         // A different projection or cleared cache cannot reuse old acknowledgements.
         replica: crypto.randomUUID(),
@@ -144,6 +157,7 @@ export async function loadState(
         epoch: crypto.randomUUID(),
         revision: null,
         snapshot: null,
+        ...(windows ? { windows } : {}),
       };
       batch.stage(metadata(STATE_TYPE, scope, state));
       if (cache) batch.stage(metadata(CACHE_TYPE, scope, state.replica));
@@ -165,7 +179,10 @@ async function assertCurrent(
   ) throw new Superseded();
 }
 
-/** Atomically moves the state from `expected` to `next` and applies its records. */
+/**
+ * Atomically moves the state from `expected` to `next` and applies its records.
+ * Returns the stored state, in which changes can have moved the start of a window.
+ */
 export async function commitState(
   database: MTPDatabase,
   scope: string,
@@ -174,11 +191,13 @@ export async function commitState(
   next: SyncState,
   check: () => void,
   records: readonly SyncRecord[] = [],
+  // Changes can be about records that are not loaded. Pages only have loaded ones.
+  source: "page" | "changes" = "page",
 ): Promise<SyncState> {
   const prefix = `${scope}\0`;
   const marker = prefix + next.epoch;
 
-  await database[RAW_TRANSACTION](async (batch, { scope: owner, encryption }) => {
+  return database[RAW_TRANSACTION](async (batch, { scope: owner, encryption }) => {
     check();
     await assertCurrent(batch, scope, definitions, expected);
 
@@ -215,6 +234,12 @@ export async function commitState(
       const address = context(owner, definition, key);
       if (current && current.version > address.version)
         throw newerVersion(type);
+      // Without the record this would leave a gap, so it stays not loaded.
+      if (
+        source === "changes" && !current && !overlaid &&
+        !isLoaded(next.windows, type, key)
+      )
+        continue;
       // A later snapshot page or projected change may already have delivered a newer value.
       if (
         current?.indexes[SYNC_INDEX] === marker &&
@@ -255,10 +280,15 @@ export async function commitState(
     }
 
     if (overlays) await settleWrites(batch, scope, next);
+    let windows = next.windows;
+    if (windows && source === "changes")
+      for (const type of new Set(records.map(({ type }) => type)))
+        windows = await trim(batch, scope, windows, type);
+    const stored = windows === next.windows ? next : { ...next, windows };
     check();
-    if (expected !== next) batch.stage(metadata(STATE_TYPE, scope, next));
+    if (expected !== stored) batch.stage(metadata(STATE_TYPE, scope, stored));
+    return stored;
   });
-  return next;
 }
 
 /** Stages deletions up to the limit and returns whether nothing is left. */
@@ -289,7 +319,11 @@ export async function finishSnapshot(
   state: SyncState,
   check: () => void,
 ): Promise<SyncState> {
-  if (state.snapshot?.after !== null) return state;
+  if (
+    state.snapshot?.after !== null ||
+    Object.values(state.windows ?? {}).some(({ fill }) => fill)
+  )
+    return state;
 
   const prefix = `${scope}\0`;
   const marker = prefix + state.epoch;
@@ -314,6 +348,29 @@ export async function finishSnapshot(
     });
   }
   return next;
+}
+
+/** Keeps only the newest records of a type's window again. */
+export async function unloadOlder(
+  database: MTPDatabase,
+  scope: string,
+  type: string,
+): Promise<void> {
+  await database[RAW_TRANSACTION](async (batch) => {
+    const state = await readSyncState(batch, scope);
+    const window = state?.windows?.[type];
+    if (!state || !window?.expanded || state.clearing) return;
+    const collapsed = {
+      ...state.windows,
+      [type]: { ...window, expanded: false },
+    };
+    const windows =
+      // An unfinished snapshot still has to replace what is stored.
+      state.revision === null
+        ? collapsed
+        : await trim(batch, scope, collapsed, type);
+    batch.stage(metadata(STATE_TYPE, scope, { ...state, windows }));
+  });
 }
 
 /** Removes part of a scope and returns whether nothing is left. */

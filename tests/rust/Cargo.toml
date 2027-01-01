@@ -12,6 +12,7 @@ mtp-core = { workspace = true, features = ["pipes", "test-helpers"] }
 mtp-host = { workspace = true, features = ["crypto", "pipes"] }
 mtp-native = { workspace = true, features = ["host", "insecure-tls", "pipes"] }
 mtp-pipes.workspace = true
+mtp-sync.workspace = true
 mtp-webserver = { workspace = true, features = ["crypto", "pipes"] }
 async-trait = "0.1"
 bytes = "1"
@@ -59,6 +60,10 @@ path = "native/eager_pipes.rs"
 [[test]]
 name = "pipe_handshake_bench"
 path = "native/pipe_handshake_bench.rs"
+
+[[test]]
+name = "sync"
+path = "sync.rs"
 
 [[test]]
 name = "webserver_adapter"

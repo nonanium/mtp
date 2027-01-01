@@ -133,6 +133,31 @@ pub struct SnapshotPage {
     pub more: bool,
 }
 
+/// A bounded read of one type's records, newest first.
+#[derive(Clone, Debug)]
+pub struct OlderRequest {
+    pub scope: String,
+    /// `DataType` name from [`SyncStore::windowed`].
+    pub data_type: String,
+    /// Return only records with a smaller key, or the newest ones without it.
+    pub before: Option<String>,
+    pub limit: usize,
+    /// Soft size target. Return fewer records rather than loading much more.
+    pub max_bytes: usize,
+    /// Map whose IDs every returned value must use.
+    pub type_map: TypeMap,
+}
+
+#[derive(Clone, Debug)]
+pub struct OlderPage {
+    /// Head revision seen by the same read transaction as `records`.
+    pub revision: Revision,
+    /// Records in descending key byte order.
+    pub records: Vec<StoredRecord>,
+    /// Whether records with smaller keys follow the last one.
+    pub more: bool,
+}
+
 /// A replica's claim that it durably stored its requested types up to `revision`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Acknowledgement {
@@ -141,6 +166,8 @@ pub struct Acknowledgement {
     pub generation: String,
     /// Identifies one local database, not a connection or a user.
     pub replica: String,
+    /// Types the replica stores completely. It leaves out types of which the
+    /// client only keeps recent records, because it never stored the others.
     pub types: Vec<String>,
     pub revision: Revision,
 }
@@ -218,6 +245,28 @@ pub trait SyncStore: Send + Sync + 'static {
         &self,
         request: SnapshotRequest,
     ) -> impl Future<Output = Result<SnapshotPage, Self::Error>> + Send;
+
+    /// `DataType` names whose records clients may load newest first instead of
+    /// completely. Their keys must sort by age. The default allows none.
+    fn windowed(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Read the head and records before a key in one read transaction.
+    /// Required for [`windowed`](Self::windowed) types.
+    fn older(
+        &self,
+        _request: OlderRequest,
+    ) -> impl Future<Output = Result<OlderPage, Self::Error>> + Send {
+        // An empty page with more records is reported as a broken contract.
+        async {
+            Ok(OlderPage {
+                revision: 0,
+                records: Vec::new(),
+                more: true,
+            })
+        }
+    }
 
     /// Store an acknowledgement durably. It may repeat and must never lower a
     /// replica's stored revision.

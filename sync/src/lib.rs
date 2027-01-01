@@ -12,8 +12,9 @@ mod wire;
 
 pub use hooks::{
     Access, Acknowledgement, Change, ChangePage, ChangeRequest, LogBounds, LoggedChange,
-    LoggedState, Peer, RecordChange, RecordState, Revision, SnapshotPage, SnapshotRequest,
-    SnapshotState, StoredRecord, SyncStore, WriteAction, WriteOutcome, WriteRequest,
+    LoggedState, OlderPage, OlderRequest, Peer, RecordChange, RecordState, Revision, SnapshotPage,
+    SnapshotRequest, SnapshotState, StoredRecord, SyncStore, WriteAction, WriteOutcome,
+    WriteRequest,
 };
 pub use server::{InvalidChange, SyncLimits, SyncServer};
 pub use session::{SyncSender, SyncService, SyncSession};

@@ -29,9 +29,11 @@ export const announcement = storage.variable("Announcement", {
   sync: true,
 });
 
+/** Keeps the newest notes on this device. `main.ts` loads older ones on demand. */
 export const notes = storage.collection("Note", {
   schema: schema.note,
   key: "Id",
+  window: 20,
   sync: true,
   write: true,
 });

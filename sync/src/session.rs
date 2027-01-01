@@ -1,8 +1,9 @@
 use crate::hooks::{
-    Access, Acknowledgement, ChangeRequest, LogBounds, LoggedState, Peer, Revision,
-    SnapshotRequest, SnapshotState, SyncStore, WriteAction, WriteOutcome, WriteRequest,
+    Access, Acknowledgement, ChangeRequest, LogBounds, LoggedState, OlderRequest, Peer, Revision,
+    SnapshotRequest, SnapshotState, StoredRecord, SyncStore, WriteAction, WriteOutcome,
+    WriteRequest,
 };
-use crate::server::Inner;
+use crate::server::{Inner, SyncLimits};
 use crate::wire::{self, Code, MAX_REVISION, Operation, Reply, Subscribe, Write};
 use mtp_codec::{CommunicationValue, DataType, DataValue, DecodeLimits, TypeMap};
 use mtp_common::CommunicationError;
@@ -114,6 +115,8 @@ struct Subscription {
     scope: String,
     replica: String,
     types: Vec<String>,
+    /// The types among them that the client loads page by page.
+    windowed: Vec<String>,
     generation: String,
     page_bytes: usize,
     /// Highest revision this client may acknowledge.
@@ -122,6 +125,17 @@ struct Subscription {
     announced: bool,
     /// Latest head the client has been told about.
     head: Revision,
+}
+
+impl Subscription {
+    /// Types that a snapshot covers and an acknowledgement speaks for.
+    fn complete_types(&self) -> Vec<String> {
+        self.types
+            .iter()
+            .filter(|name| !self.windowed.contains(name))
+            .cloned()
+            .collect()
+    }
 }
 
 /// Why a request was not answered with data.
@@ -201,6 +215,36 @@ impl Page {
         self.used += size;
         self.records.push(record);
         true
+    }
+
+    /// Add stored records up to the limits. Returns whether some did not fit.
+    fn fill(
+        &mut self,
+        records: Vec<StoredRecord>,
+        head: Revision,
+        limits: SyncLimits,
+        mut check: impl FnMut(&StoredRecord) -> Result<(), Failure>,
+    ) -> Result<bool, Failure> {
+        for record in records {
+            check(&record)?;
+            let state = match record.state {
+                SnapshotState::Present(value, revision) => LoggedState::Upsert(value, revision),
+                SnapshotState::Pruned(revision) => LoggedState::Pruned(revision),
+            };
+            if let LoggedState::Upsert(_, revision) | LoggedState::Pruned(revision) = &state {
+                check_record_revision(*revision, head)?;
+            }
+            if !wire::valid_key(&record.key) {
+                return Err(corrupt("invalid record key"));
+            }
+            let (value, size) =
+                wire::record(record.data_type, record.key, state, limits.max_record_bytes)
+                    .map_err(retryable)?;
+            if self.records.len() >= limits.page_records.max(1) || !self.push(value, size) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -310,6 +354,14 @@ impl<S: SyncStore> Session<S> {
                 .snapshot(id, base, after)
                 .await
                 .map(|(base, complete, records)| reply().snapshot(base, complete, records)),
+            Some(Operation::Older {
+                data_type,
+                before,
+                limit,
+            }) => self
+                .older(id, data_type, before, limit)
+                .await
+                .map(|(head, complete, records)| reply().older(head, complete, records)),
             Some(Operation::Changes { after }) => self
                 .changes(id, after)
                 .await
@@ -441,7 +493,13 @@ impl<S: SyncStore> Session<S> {
                 .and_then(|data_type| data_type.try_to_id(&self.type_map))
                 .is_some()
         });
-        if !known_types || max_bytes < limits.max_record_bytes.saturating_add(FRAME_OVERHEAD) {
+        let windows = request.windowed.iter().all(|name| {
+            request.types.contains(name) && self.inner.store.windowed().contains(&name.as_str())
+        });
+        if !known_types
+            || !windows
+            || max_bytes < limits.max_record_bytes.saturating_add(FRAME_OVERHEAD)
+        {
             return Err(Failure::Reject(Code::InvalidRequest));
         }
         if self.subscriptions.len() >= limits.max_subscriptions {
@@ -470,6 +528,7 @@ impl<S: SyncStore> Session<S> {
                 scope: request.scope,
                 replica: request.replica,
                 types: request.types,
+                windowed: request.windowed,
                 generation: access.generation,
                 page_bytes: limits.page_bytes.min(max_bytes - FRAME_OVERHEAD),
                 deliverable: 0,
@@ -533,12 +592,23 @@ impl<S: SyncStore> Session<S> {
             return Err(Failure::Reject(Code::SnapshotRequired));
         }
 
+        let types = subscription.complete_types();
+        if types.is_empty() {
+            // Nothing to copy, but the client still needs to know where to continue.
+            let head = self.bounds(&subscription.scope).await?.head;
+            self.authorize(&subscription.scope, &subscription.generation)
+                .await?;
+            let base = base.unwrap_or(head);
+            self.deliver(id, base);
+            return Ok((base, true, Vec::new()));
+        }
+
         let page = self
             .inner
             .store
             .snapshot(SnapshotRequest {
                 scope: subscription.scope.clone(),
-                types: subscription.types.clone(),
+                types: types.clone(),
                 after: after.clone(),
                 limit: self.inner.limits.page_records,
                 max_bytes: subscription.page_bytes,
@@ -554,45 +624,20 @@ impl<S: SyncStore> Session<S> {
             return Err(Failure::Reject(Code::SnapshotRequired));
         }
 
-        let mut more = page.more;
         let mut last = after;
         let mut filled = Page::new(subscription.page_bytes);
-        for record in page.records {
-            let position = (record.data_type, record.key);
+        let cut = filled.fill(page.records, page.revision, self.inner.limits, |record| {
+            let position = (record.data_type.clone(), record.key.clone());
             if last.as_ref().is_some_and(|last| *last >= position) {
                 return Err(corrupt("snapshot records are out of order"));
             }
-            if !subscription.types.contains(&position.0) {
+            if !types.contains(&position.0) {
                 return Err(corrupt("snapshot contains a type that was not requested"));
             }
-            let state = match record.state {
-                SnapshotState::Present(value, revision) => {
-                    check_record_revision(revision, page.revision)?;
-                    LoggedState::Upsert(value, revision)
-                }
-                SnapshotState::Pruned(revision) => {
-                    check_record_revision(revision, page.revision)?;
-                    LoggedState::Pruned(revision)
-                }
-            };
-            if !wire::valid_key(&position.1) {
-                return Err(corrupt("invalid snapshot key"));
-            }
-            let (value, size) = wire::record(
-                position.0.clone(),
-                position.1.clone(),
-                state,
-                self.inner.limits.max_record_bytes,
-            )
-            .map_err(retryable)?;
-            if filled.records.len() >= self.inner.limits.page_records.max(1)
-                || !filled.push(value, size)
-            {
-                more = true;
-                break;
-            }
             last = Some(position);
-        }
+            Ok(())
+        })?;
+        let more = page.more || cut;
         if more && filled.records.is_empty() {
             return Err(corrupt("an empty snapshot page claims more records"));
         }
@@ -603,6 +648,66 @@ impl<S: SyncStore> Session<S> {
             self.deliver(id, base);
         }
         Ok((base, !more, filled.records))
+    }
+
+    /// Read the records of a windowed type before a key, newest first.
+    ///
+    /// The client applies changes it has not seen yet on top of them.
+    async fn older(
+        &self,
+        id: u64,
+        data_type: String,
+        before: Option<String>,
+        limit: usize,
+    ) -> Result<(Revision, bool, Vec<DataValue>), Failure> {
+        let subscription = self.subscription(id)?;
+        if limit == 0 || !subscription.windowed.contains(&data_type) {
+            return Err(Failure::Reject(Code::InvalidRequest));
+        }
+        self.authorize(&subscription.scope, &subscription.generation)
+            .await?;
+
+        let limits = SyncLimits {
+            page_records: limit.min(self.inner.limits.page_records.max(1)),
+            ..self.inner.limits
+        };
+        let page = self
+            .inner
+            .store
+            .older(OlderRequest {
+                scope: subscription.scope.clone(),
+                data_type: data_type.clone(),
+                before: before.clone(),
+                limit: limits.page_records,
+                max_bytes: subscription.page_bytes,
+                type_map: self.type_map.clone(),
+            })
+            .await
+            .map_err(retryable)?;
+        if page.revision > MAX_REVISION {
+            return Err(corrupt("revision out of range"));
+        }
+
+        let mut last = before;
+        let mut filled = Page::new(subscription.page_bytes);
+        let cut = filled.fill(page.records, page.revision, limits, |record| {
+            if record.data_type != data_type {
+                return Err(corrupt("an older page contains another type"));
+            }
+            if last.as_ref().is_some_and(|last| *last <= record.key) {
+                return Err(corrupt("older records are out of order"));
+            }
+            last = Some(record.key.clone());
+            Ok(())
+        })?;
+        let more = page.more || cut;
+        if more && filled.records.is_empty() {
+            return Err(corrupt("an empty older page claims more records"));
+        }
+
+        self.authorize(&subscription.scope, &subscription.generation)
+            .await?;
+        Ok((page.revision, !more, filled.records))
     }
 
     async fn changes(
@@ -698,7 +803,7 @@ impl<S: SyncStore> Session<S> {
             peer: self.peer.clone(),
             generation: subscription.generation.clone(),
             replica: subscription.replica.clone(),
-            types: subscription.types.clone(),
+            types: subscription.complete_types(),
             revision,
         };
         self.inner

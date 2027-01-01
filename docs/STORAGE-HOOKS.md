@@ -33,12 +33,14 @@ become visible in order: concurrent writers of one scope must serialize.
 | `bounds` | Oldest revision in the log and the head. |
 | `changes` | Changes after a revision, unfiltered and without gaps. |
 | `snapshot` | Current records after a position, ordered by type and key. |
+| `windowed` | Optional list of `DataType` names that clients may load [newest first](#windows). Empty by default. |
+| `older` | Records of one type before a key, in descending key order. Required for `windowed` types. |
 | `acknowledge` | Durably store what a replica has. |
 | `acknowledged` | Optional callback afterwards, for example to prune or compact. |
 | `writable` | Optional list of `DataType` names that clients may write. Empty by default. |
 | `write` | Validate, authorize and apply one client write. Required for `writable` types. |
 
-`changes` and `snapshot` must each use one read transaction. MTP checks ordering,
+`changes`, `snapshot` and `older` must each use one read transaction. MTP checks ordering,
 gaps and sizes, and reports a broken contract as a retryable failure.
 
 ```rust
@@ -107,6 +109,22 @@ Without `base`, the server decides by commit order: the last write to commit
 wins. The [reference application](../tests/fixtures/example/storage-sync/src/store.rs)
 shows a complete hook.
 
+## Windows
+
+List a type in `windowed` to let clients keep only its
+[newest records](./SYNC.md#load-older-records-on-demand) and load older ones on
+demand. Its keys must sort by age. Validate that for client writes, because a key
+with a wrong time appears in the wrong place.
+
+`older` returns up to `limit` records with a key smaller than `before`, or the
+newest ones without it, from the largest key down. Compare keys by bytes, like
+SQLite's default collation. Include `Pruned` markers as in a snapshot. MTP checks
+access before and after each page, as for every read.
+
+Clients without a window for the type still get all of it in the snapshot.
+`Acknowledgement::types` leaves out windowed types, because such a client never
+stored the older records. Do not prune them on its word.
+
 ## Deleted and pruned
 
 `Deleted` removes the record from clients. `Pruned` means that the server dropped
@@ -115,7 +133,8 @@ its copy after delivery, and clients keep theirs.
 `changes` and `snapshot` return `Pruned` with the revision that recorded the
 dropped value, not the one that pruned it. A client that never received that
 value cannot get it anymore. It keeps its older copy and shows it as `cached`,
-never as `synced`. To avoid that, prune only what every replica acknowledged.
+never as `synced`. To avoid that, prune only what every replica acknowledged, and
+only types in `Acknowledgement::types`.
 Pruning is not a change to the value, so it must not outdate a write's `base`.
 
 **A snapshot must return a `Pruned` marker for every pruned record that was not

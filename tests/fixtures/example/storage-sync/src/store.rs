@@ -4,11 +4,12 @@ use crate::schema;
 use mtp::codec::DataValue;
 use mtp::sync::{
     Access, Acknowledgement, Change, ChangePage, ChangeRequest, LogBounds, LoggedChange,
-    LoggedState, Peer, RecordChange, RecordState, Revision, SnapshotPage, SnapshotRequest,
-    SnapshotState, StoredRecord, SyncStore, WriteAction, WriteOutcome, WriteRequest,
+    LoggedState, OlderPage, OlderRequest, Peer, RecordChange, RecordState, Revision, SnapshotPage,
+    SnapshotRequest, SnapshotState, StoredRecord, SyncStore, WriteAction, WriteOutcome,
+    WriteRequest,
 };
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Row, Rows, Transaction, params, params_from_iter};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -21,8 +22,11 @@ pub(crate) const ANYONE: u64 = 0;
 /// Clients may write these types. Everything else stays read-only.
 const WRITABLE: &[&str] = &["ExampleText", "Note"];
 
+/// Clients may load these types newest first. Their keys start with the creation time.
+const WINDOWED: &[&str] = &["Note"];
+
 /// Only the server knows this limit, so clients learn about it from a rejection.
-const MAX_NOTES: i64 = 20;
+const MAX_NOTES: i64 = 1000;
 
 const SCHEMA: &str = "
     PRAGMA journal_mode = WAL;
@@ -258,6 +262,41 @@ fn decode(bytes: &[u8]) -> rusqlite::Result<DataValue> {
     })
 }
 
+/// Read a record from `type, key, value, revision`, and the size of its value.
+fn stored_record(row: &Row<'_>) -> rusqlite::Result<(StoredRecord, usize)> {
+    let value: Option<Vec<u8>> = row.get(2)?;
+    let size = value.as_ref().map_or(0, Vec::len);
+    let value_revision = row.get::<_, i64>(3)?.cast_unsigned();
+    let record = StoredRecord {
+        data_type: row.get(0)?,
+        key: row.get(1)?,
+        state: match value {
+            Some(value) => SnapshotState::Present(decode(&value)?, value_revision),
+            None => SnapshotState::Pruned(value_revision),
+        },
+    };
+    Ok((record, size))
+}
+
+/// Collect records until a limit is reached. Returns whether more follow.
+fn page(
+    mut rows: Rows<'_>,
+    limit: usize,
+    max_bytes: usize,
+) -> rusqlite::Result<(Vec<StoredRecord>, bool)> {
+    let mut records = Vec::new();
+    let mut total = 0;
+    while let Some(row) = rows.next()? {
+        if records.len() >= limit || total >= max_bytes {
+            return Ok((records, true));
+        }
+        let (record, size) = stored_record(row)?;
+        total += size;
+        records.push(record);
+    }
+    Ok((records, false))
+}
+
 impl RecordChange<&Transaction<'_>> for Store {
     type Output = rusqlite::Result<Revision>;
 
@@ -397,30 +436,38 @@ impl SyncStore for Store {
                 .into_iter()
                 .chain(request.types)
                 .map(Value::Text);
-            let mut rows = statement.query(params_from_iter(arguments))?;
-
-            let mut records = Vec::new();
-            let mut size = 0;
-            let mut more = false;
-            while let Some(row) = rows.next()? {
-                if records.len() >= request.limit || size >= request.max_bytes {
-                    more = true;
-                    break;
-                }
-                let value: Option<Vec<u8>> = row.get(2)?;
-                size += value.as_ref().map_or(0, Vec::len);
-                let value_revision = row.get::<_, i64>(3)?.cast_unsigned();
-                records.push(StoredRecord {
-                    data_type: row.get(0)?,
-                    key: row.get(1)?,
-                    state: match value {
-                        Some(value) => SnapshotState::Present(decode(&value)?, value_revision),
-                        None => SnapshotState::Pruned(value_revision),
-                    },
-                });
-            }
+            let rows = statement.query(params_from_iter(arguments))?;
+            let (records, more) = page(rows, request.limit, request.max_bytes)?;
 
             Ok(SnapshotPage {
+                revision: bounds(transaction, &request.scope)?.head,
+                records,
+                more,
+            })
+        })
+        .await
+    }
+
+    fn windowed(&self) -> &[&str] {
+        WINDOWED
+    }
+
+    async fn older(&self, request: OlderRequest) -> rusqlite::Result<OlderPage> {
+        self.transaction(move |transaction| {
+            let before = request.before.as_ref().map_or("", |_| "AND key < ?");
+            let mut statement = transaction.prepare_cached(&format!(
+                "SELECT type, key, value, revision
+                 FROM records JOIN revisions USING (scope, type, key)
+                 WHERE scope = ? AND type = ? {before}
+                 ORDER BY key DESC"
+            ))?;
+            let arguments = [request.scope.clone(), request.data_type]
+                .into_iter()
+                .chain(request.before);
+            let rows = statement.query(params_from_iter(arguments))?;
+            let (records, more) = page(rows, request.limit, request.max_bytes)?;
+
+            Ok(OlderPage {
                 revision: bounds(transaction, &request.scope)?.head,
                 records,
                 more,

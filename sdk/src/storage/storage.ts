@@ -18,6 +18,7 @@ import {
 } from "./definition.js";
 import { PendingWritesError, StorageError } from "./error.js";
 import {
+  constant,
   LOADING,
   type StorageObservable,
 } from "./observable.js";
@@ -94,13 +95,21 @@ interface CollectionOptions<S extends MTPSchema, Default, Write, KeyName>
   >;
   /** Evict the oldest records beyond this number. Only for `cache`. */
   maxRecords?: number;
+  /**
+   * Sync only this many of the newest records, and older ones with `loadOlder`.
+   * Record keys must sort by age. Has no effect without `sync`.
+   */
+  window?: number;
 }
 
 type Value<S extends MTPSchema, Default> =
   | MTPSchemaOutput<S>
   | ([Default] extends [undefined] ? undefined : never);
 
-/** `local` values are not synced. Undefined means that nothing is stored. */
+/**
+ * `local` values are not synced. Undefined means that nothing is stored, and for
+ * synced values also that no record is known to exist.
+ */
 export type ValueState = RecordState | "local" | undefined;
 
 export interface ReadonlyVariable<S extends MTPSchema, Default = undefined> {
@@ -137,6 +146,16 @@ export interface ReadonlyCollection<S extends MTPSchema, Default = undefined> {
   ): StorageObservable<StorageRow<S>[]>;
   /** Observes how one record relates to the server. */
   state(key: string): StorageObservable<ValueState>;
+  /**
+   * Loads the next older records of a collection with a `window`, as many as the
+   * window holds by default. Resolves once they are stored, or when there are
+   * none. Rejects while offline. Calls during a running load join it.
+   */
+  loadOlder(count?: number): Promise<void>;
+  /** Keeps only the newest records of the `window` again. */
+  unloadOlder(): Promise<void>;
+  /** Observes whether the server may have older records that are not loaded. */
+  hasOlder(): StorageObservable<boolean>;
 }
 
 export interface WritableCollection<
@@ -180,16 +199,9 @@ export interface StorageDiagnostics {
   }[];
 }
 
-const LOCAL_SNAPSHOT = { status: "ready", value: "local" } as const;
-const LOCAL: StorageObservable<ValueState> = {
-  subscribe: () => () => {},
-  getSnapshot: () => LOCAL_SNAPSHOT,
-};
-const NO_WRITES_SNAPSHOT = { status: "ready", value: [] as QueuedWrite[] } as const;
-const NO_WRITES: StorageObservable<QueuedWrite[]> = {
-  subscribe: () => () => {},
-  getSnapshot: () => NO_WRITES_SNAPSHOT,
-};
+const LOCAL = constant<ValueState>("local");
+const NO_WRITES = constant<QueuedWrite[]>([]);
+const ALL_LOADED = constant(false);
 const OFFLINE: SyncStatus = { state: "offline" };
 const CLOSED = {
   status: "error",
@@ -224,6 +236,9 @@ interface Untyped {
     definition: Definition,
     ...key: string[]
   ): StorageObservable<ValueState>;
+  loadOlder(definition: Definition, count?: number): Promise<void>;
+  unloadOlder(definition: Definition): Promise<void>;
+  hasOlder(definition: Definition): StorageObservable<boolean>;
 }
 
 /** Leaves out what is not set, because an explicit undefined is a default too. */
@@ -300,12 +315,13 @@ export class MTPStorage {
   ): [Write] extends [true]
     ? WritableCollection<S, Default, KeyName>
     : ReadonlyCollection<S, Default> {
-    const { indexes, maxRecords } = options;
+    const { indexes, maxRecords, window } = options;
     const declared = this.#declare(
       collection(type, options.schema, {
         ...definitionOptions(options),
         ...(indexes ? { indexes } : {}),
         ...(maxRecords === undefined ? {} : { maxRecords }),
+        ...(window === undefined ? {} : { window }),
       }) as Definition,
       options,
     );
@@ -507,6 +523,20 @@ export class MTPStorage {
       if (!write)
         throw new StorageError("read_only", `${definition.type} is read-only`);
     };
+    /** Observes sync once someone subscribes, because that starts it. */
+    const observeSync = <T>(
+      open: (sync: Untyped) => StorageObservable<T>,
+    ): StorageObservable<T> => {
+      let source: StorageObservable<T> | undefined;
+      return {
+        subscribe: (listener) => {
+          if (!source && this.#closing) return () => {};
+          source ??= open(start());
+          return source.subscribe(listener);
+        },
+        getSnapshot: () => source?.getSnapshot() ?? (this.#closing ? CLOSED : LOADING),
+      };
+    };
 
     return {
       definition,
@@ -530,18 +560,20 @@ export class MTPStorage {
           },
         };
       },
-      state: (...key: string[]): StorageObservable<ValueState> => {
-        if (scope === null) return LOCAL;
-        let states: StorageObservable<ValueState> | undefined;
-        return {
-          subscribe: (listener) => {
-            if (!states && this.#closing) return () => {};
-            states ??= start().recordState(definition, ...key);
-            return states.subscribe(listener);
-          },
-          getSnapshot: () => states?.getSnapshot() ?? (this.#closing ? CLOSED : LOADING),
-        };
+      state: (...key: string[]): StorageObservable<ValueState> =>
+        scope === null
+          ? LOCAL
+          : observeSync((sync) => sync.recordState(definition, ...key)),
+      loadOlder: async (count?: number) => {
+        if (scope !== null) await start().loadOlder(definition, count);
       },
+      unloadOlder: async () => {
+        if (scope !== null) await start().unloadOlder(definition);
+      },
+      hasOlder: () =>
+        scope === null
+          ? ALL_LOADED
+          : observeSync((sync) => sync.hasOlder(definition)),
       set: async (...args: unknown[]) => {
         assertWritable();
         const address =

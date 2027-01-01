@@ -10,6 +10,9 @@ pub const SYNC: &str = "sync/1";
 /// Client writes within a storage sync subscription.
 pub const SYNC_WRITE: &str = "sync-write/1";
 
+/// Loading recent records first within a storage sync subscription.
+pub const SYNC_WINDOW: &str = "sync-window/1";
+
 const MAX_CAPABILITIES: usize = 32;
 const MAX_CAPABILITY_LENGTH: usize = 64;
 

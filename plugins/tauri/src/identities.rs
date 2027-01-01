@@ -244,6 +244,7 @@ impl Identities {
                 [
                     mtp_codec::capabilities::SYNC,
                     mtp_codec::capabilities::SYNC_WRITE,
+                    mtp_codec::capabilities::SYNC_WINDOW,
                 ]
                 .map(str::to_string),
             );

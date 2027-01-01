@@ -40,6 +40,8 @@ export type Definition<S extends MTPSchema = MTPSchema<any, any>> =
     indexes?: Indexes<S>;
     // Oldest records beyond this number are evicted. Cache collections only.
     maxRecords?: number;
+    // Newest records by key that sync keeps on the device. Collections only.
+    window?: number;
   };
 
 /** Orders the cache records of a type by when they were stored. */
@@ -129,9 +131,17 @@ export function collection<T extends MTPStorageType, S extends MTPSchema>(
   options: Options<NoInfer<S>> & {
     indexes?: Indexes<NoInfer<S>>;
     maxRecords?: number;
+    window?: number;
   } = {},
 ) {
-  const { maxRecords } = options;
+  const { maxRecords, window } = options;
+  if (window !== undefined) {
+    // Evicted records could not be told apart from deleted ones.
+    if (maxRecords !== undefined)
+      throw new TypeError("A collection with a window cannot limit its records");
+    if (!Number.isSafeInteger(window) || window < 1)
+      throw new RangeError("Invalid window");
+  }
   if (maxRecords !== undefined) {
     if (options.class !== "cache")
       throw new TypeError("Only cache collections can limit their records");

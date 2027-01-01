@@ -51,7 +51,7 @@ until a fixed build is released. Nothing is skipped or lost. Extend the
 [shared cases](./STORAGE-HOOKS.md#keep-rust-and-typescript-schemas-compatible)
 with both shapes first.
 
-Changing `sync`, `scope` or the set of types in a scope starts a new snapshot.
+Changing `sync`, `scope`, a `window` or the set of types in a scope starts a new snapshot.
 Before changing `scope`, wait until `storage.writes()` is empty, because queued
 writes stay in the old scope and are no longer sent. Records of the old scope
 stay until you call `clearSync(storage.database, oldScope)`.

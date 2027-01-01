@@ -84,6 +84,7 @@ const messages = storage.collection("Messages", {
   key: "id",
   write: true,
   sync: true,
+  window: 50,
 });
 const tags = storage.collection("Tags", { schema: note, write: true });
 
@@ -97,6 +98,10 @@ void tags.set("k", "red");
 messages.observe({ prefix: "a" }) satisfies StorageObservable<
   { key: string; value: { id: string; size: number } }[]
 >;
+messages.loadOlder(20) satisfies Promise<void>;
+messages.hasOlder() satisfies StorageObservable<boolean>;
+// @ts-expect-error a variable has no older records
+void theme.loadOlder();
 // @ts-expect-error declarations are read-only by default
 void title.set(1);
 // @ts-expect-error the key comes from the value

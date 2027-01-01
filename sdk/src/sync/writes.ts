@@ -41,6 +41,7 @@ import {
   type StoredWrite,
 } from "./queue.js";
 import { readSyncState, Superseded, type SyncState } from "./state.js";
+import { isLoaded } from "./window.js";
 
 // Room for the names and numbers around a value in its frame.
 const FRAME_OVERHEAD = 4096;
@@ -148,8 +149,10 @@ async function knownRevision(
   const delivered = record?.indexes[SYNC_INDEX]?.startsWith(`${scope}\0`)
     ? record
     : undefined;
+  // Changes to a record outside the window are not stored, so it is not known at all.
+  const unloaded = !delivered && !isLoaded(state?.windows, type, key);
   // An incomplete snapshot only covers the records it already delivered.
-  const cursor = state?.revision ??
+  const cursor = unloaded ? 0 : state?.revision ??
     (delivered?.indexes[SYNC_INDEX] === `${scope}\0${state?.epoch}`
       ? state?.snapshot?.base ?? 0
       : 0);
@@ -331,8 +334,15 @@ export async function finishWrite(
  * - `rejected`: a write was rejected and still waits for a decision.
  * - `synced`: the stored copy is current.
  * - `cached`: the stored copy is or may be outdated, or was only written locally.
+ * - `not_loaded`: nothing is stored, but the server may have the record, because
+ *   it is older than what its collection has loaded.
  */
-export type RecordState = "cached" | "pending" | "synced" | "rejected";
+export type RecordState =
+  | "cached"
+  | "pending"
+  | "synced"
+  | "rejected"
+  | "not_loaded";
 
 /** Observes a stored record's state, assuming that its scope is live. */
 export function observeRecord(
@@ -340,7 +350,7 @@ export function observeRecord(
   scope: string,
   type: string,
   key: string,
-): StorageObservable<RecordState | undefined> {
+): StorageObservable<"synced" | "cached" | undefined> {
   return database[RAW_OBSERVE]({ type, key }, async (batch) => {
     const [record] = await batch.read({ type, key });
     if (!record || isPinnedDeletion(record)) return undefined;

@@ -46,6 +46,8 @@ pub(crate) struct Subscribe {
     pub revision: Option<Revision>,
     pub generation: Option<String>,
     pub max_bytes: usize,
+    /// The types among them to load newest first, page by page.
+    pub windowed: Vec<String>,
 }
 
 pub(crate) enum Operation {
@@ -53,6 +55,11 @@ pub(crate) enum Operation {
     Snapshot {
         base: Option<Revision>,
         after: Option<(String, String)>,
+    },
+    Older {
+        data_type: String,
+        before: Option<String>,
+        limit: usize,
     },
     Changes {
         after: Revision,
@@ -89,6 +96,21 @@ fn text(value: &DataValue, max: usize) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn key(value: &DataValue) -> Option<String> {
+    value
+        .as_str()
+        .filter(|key| valid_key(key))
+        .map(str::to_owned)
+}
+
+fn types(value: &DataValue) -> Option<Vec<String>> {
+    let types = value.as_array_slice()?;
+    if types.len() > MAX_TYPES {
+        return None;
+    }
+    types.iter().map(|value| text(value, 256)).collect()
+}
+
 fn optional<T>(value: &DataValue, read: impl FnOnce(&DataValue) -> Option<T>) -> Option<Option<T>> {
     match value {
         DataValue::Null => Some(None),
@@ -109,20 +131,29 @@ pub(crate) fn parse(frame: &CommunicationValue) -> Option<(u64, Option<Operation
 
 fn operation(name: &str, fields: &[DataValue]) -> Option<Operation> {
     match (name, fields) {
-        ("subscribe", [scope, replica, types, generation, revision, max_bytes, ..]) => {
+        (
+            "subscribe",
+            [
+                scope,
+                replica,
+                names,
+                generation,
+                revision,
+                max_bytes,
+                rest @ ..,
+            ],
+        ) => {
             let generation = optional(generation, |value| text(value, 256))?;
             let revision = optional(revision, number)?;
             if revision.is_some() && generation.is_none() {
                 return None;
             }
-            let types = types.as_array_slice()?;
-            if types.is_empty() || types.len() > MAX_TYPES {
-                return None;
-            }
-            let types = types
-                .iter()
-                .map(|value| text(value, 256))
-                .collect::<Option<Vec<_>>>()?;
+            let types = types(names).filter(|types| !types.is_empty())?;
+            // Clients without `sync-window/1` leave this field out.
+            let windowed = match rest.first() {
+                Some(windowed) => self::types(windowed)?,
+                None => Vec::new(),
+            };
 
             Some(Operation::Subscribe(Subscribe {
                 scope: text(scope, 256)?,
@@ -131,18 +162,21 @@ fn operation(name: &str, fields: &[DataValue]) -> Option<Operation> {
                 revision,
                 generation,
                 max_bytes: usize::try_from(number(max_bytes)?).ok()?,
+                windowed,
             }))
         }
-        ("snapshot", [base, data_type, key, ..]) => Some(Operation::Snapshot {
+        ("snapshot", [base, data_type, last, ..]) => Some(Operation::Snapshot {
             base: optional(base, number)?,
             after: match optional(data_type, |value| text(value, 256))? {
-                Some(data_type) => Some((
-                    data_type,
-                    key.as_str().filter(|key| valid_key(key))?.to_owned(),
-                )),
-                None if matches!(key, DataValue::Null) => None,
+                Some(data_type) => Some((data_type, key(last)?)),
+                None if matches!(last, DataValue::Null) => None,
                 None => return None,
             },
+        }),
+        ("older", [data_type, before, limit, ..]) => Some(Operation::Older {
+            data_type: text(data_type, 256)?,
+            before: optional(before, key)?,
+            limit: usize::try_from(number(limit)?).ok()?,
         }),
         ("changes", [after, ..]) => Some(Operation::Changes {
             after: number(after)?,
@@ -150,16 +184,18 @@ fn operation(name: &str, fields: &[DataValue]) -> Option<Operation> {
         ("acknowledge", [revision, ..]) => Some(Operation::Acknowledge {
             revision: number(revision)?,
         }),
-        ("write", [mutation, data_type, key, value, base, ..]) => Some(Operation::Write(Write {
-            mutation: text(mutation, 64)?,
-            data_type: text(data_type, 256)?,
-            key: key.as_str().filter(|key| valid_key(key))?.to_owned(),
-            value: optional(value, |value| match value {
-                DataValue::Bytes(bytes) => Some(bytes.clone()),
-                _ => None,
-            })?,
-            base: optional(base, number)?,
-        })),
+        ("write", [mutation, data_type, address, value, base, ..]) => {
+            Some(Operation::Write(Write {
+                mutation: text(mutation, 64)?,
+                data_type: text(data_type, 256)?,
+                key: key(address)?,
+                value: optional(value, |value| match value {
+                    DataValue::Bytes(bytes) => Some(bytes.clone()),
+                    _ => None,
+                })?,
+                base: optional(base, number)?,
+            }))
+        }
         ("unsubscribe", _) => Some(Operation::Unsubscribe),
         _ => None,
     }
@@ -206,10 +242,29 @@ impl Reply<'_> {
         complete: bool,
         records: Vec<DataValue>,
     ) -> CommunicationValue {
+        self.page("snapshot", base, complete, records)
+    }
+
+    pub(crate) fn older(
+        self,
+        head: Revision,
+        complete: bool,
+        records: Vec<DataValue>,
+    ) -> CommunicationValue {
+        self.page("older", head, complete, records)
+    }
+
+    fn page(
+        self,
+        name: &str,
+        revision: Revision,
+        complete: bool,
+        records: Vec<DataValue>,
+    ) -> CommunicationValue {
         self.build(
-            "snapshot",
+            name,
             [
-                DataValue::UnsignedNumber(base.into()),
+                DataValue::UnsignedNumber(revision.into()),
                 if complete {
                     DataValue::BoolTrue
                 } else {

@@ -16,6 +16,12 @@ export interface StorageObservable<T> {
 
 export const LOADING = { status: "loading" } as const;
 
+/** An observable for a value that never changes. */
+export function constant<T>(value: T): StorageObservable<T> {
+  const snapshot = { status: "ready", value } as const;
+  return { subscribe: () => () => {}, getSnapshot: () => snapshot };
+}
+
 /** Runs a callback so that its error is reported without interrupting the caller. */
 export function isolate(callback: () => void): void {
   try {

@@ -100,14 +100,23 @@ function renderNotes(): void {
 show(stored, renderNotes);
 show(writes, renderNotes);
 
+const older = notes.hasOlder();
+const loadOlder = find<HTMLButtonElement>("#older");
+loadOlder.onclick = () => report(notes.loadOlder());
+show(older, ({ value }) => {
+  loadOlder.hidden = !value;
+});
+
 const form = find<HTMLFormElement>("#add");
 const input = find<HTMLInputElement>("#content");
 form.onsubmit = (event) => {
   event.preventDefault();
+  const now = Date.now();
   const note = {
-    Id: crypto.randomUUID(),
+    // The window of `notes` needs keys that sort by age.
+    Id: `${String(now).padStart(16, "0")}-${crypto.randomUUID()}`,
     Content: input.value,
-    CreatedAt: Date.now(),
+    CreatedAt: now,
   };
   form.reset();
   report(notes.set(note));

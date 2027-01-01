@@ -38,6 +38,7 @@ fn capabilities() -> Vec<String> {
     vec![
         mtp_codec::capabilities::SYNC.into(),
         mtp_codec::capabilities::SYNC_WRITE.into(),
+        mtp_codec::capabilities::SYNC_WINDOW.into(),
     ]
 }
 
